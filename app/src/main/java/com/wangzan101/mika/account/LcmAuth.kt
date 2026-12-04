@@ -1,0 +1,275 @@
+/*
+ * LcmAuth.kt
+ *
+ * LAAP 统一身份（小黄云版）—— 对接 mobile.laap.cn 的 Cloudflare Pages Functions。
+ *
+ * ── 为什么要第三个后端 ──
+ *
+ * 前面两个都各有硬伤：
+ *   · SupabaseAuth：项目域名已经不存在了（vqvltknlyuzmfauigukk.supabase.co
+ *     在 DNS 里查不到），手机验证码那条路彻底断了。
+ *   · LaapAuth：连的是 laap.cn 的 Convex（/api/v1/auth），只有邮箱密码，
+ *     没有手机验证码 —— 而手机号才是国内用户的默认习惯。
+ *
+ * 这个后端接的是 **mobile.laap.cn/api/auth**，跑在 Cloudflare Pages Functions + D1 上。
+ * 它的能力最全：
+ *   · 邮箱/用户名/手机号 统一登录（/unified-login，用户不用记"我用哪个注册的"）
+ *   · 手机验证码全套（/phone-send、/phone-login）
+ *   · 注册即发 LAAPer 编号（laap_id）
+ *   · 30 天会话，D1 里只存 sha256 哈希
+ *
+ * ── 与 LaapAuth 的三个实质差别 ──
+ *
+ * 1. **没有 email**。D1 的 users 表以 username 为唯一键，注释写得很清楚：
+ *    "按 username 而不是 email：D1 里 username 是唯一键"。
+ *    所以 register() 的 email 参数在这里会被忽略 —— 但**不报错**，
+ *    因为界面可能是从别的后端切过来的，为一个用不上的字段阻断注册不合理。
+ *
+ * 2. **没有 refresh**。token 有效期 30 天，服务端不提供刷新端点。
+ *    到期就重新登录。这比"每 55 分钟刷一次"简单得多，也少一处会坏的齿轮。
+ *
+ * 3. **响应里直接带 user**。不像 LaapAuth 还要再调一次 /me。
+ *    少一次往返，登录能快 100~300ms —— 这是用户能感觉到的差别。
+ *
+ * 端点（实测于 2026-11-12）：
+ *   POST /unified-login  {identifier, password}        → {ok, token, user, laap_id, identitySource}
+ *   POST /register       {username, password, displayName?} → {ok, token, user, laap_id}
+ *   POST /phone-send     {phone, purpose}              → {ok, purpose, debugCode?}
+ *   POST /phone-login    {phone, code}                 → {ok, token, user, laap_id}
+ *   GET  /me             Bearer                        → {ok, user}
+ *   POST /logout         Bearer                        → {ok}
+ *
+ * This file is part of LAAP Mobile, licensed under GPL v3.
+ */
+
+package com.wangzan101.mika.account
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class LcmAuth(
+    /** 账号服务根地址。留空视为未配置，App 退化为纯本地模式。 */
+    private val apiBase: String = DEFAULT_API_BASE,
+    private val client: OkHttpClient = defaultClient(),
+) : AuthBackend {
+
+    override val kind: String get() = "lcm"
+
+    override val isConfigured: Boolean get() = apiBase.isNotBlank()
+
+    /** 有凭据的账号体系：没有"点一下就开个号"。 */
+    override val supportsAnonymous: Boolean get() = false
+
+    /** **关键区别**：这个后端真的有手机验证码（Cloudflare Functions + D1 那套）。 */
+    override val supportsPhoneOtp: Boolean get() = true
+
+    override val supportsRegister: Boolean get() = true
+
+    // ── 不支持的能力 ──
+
+    override suspend fun signInAnonymously(): AuthResult = AuthResult.Failed(
+        AuthError.NotSupported("LAAP 账号需要手机号或用户名，不支持匿名开户")
+    )
+
+    override suspend fun refresh(refreshToken: String): AuthResult = AuthResult.Failed(
+        AuthError.NotSupported("LAAP 账号的会话是 30 天长效，不需要刷新；过期请重新登录")
+    )
+
+    override suspend fun bindEmail(accessToken: String, email: String): BindResult = BindResult.Failed(
+        AuthError.NotSupported("LAAP 账号用手机号或用户名，不绑定邮箱")
+    )
+
+    // ── 密码登录 ──
+
+    override suspend fun signInWithPassword(account: String, password: String): AuthResult =
+        withContext(Dispatchers.IO) {
+            val body = JsonObject(
+                mapOf(
+                    // identifier 可以是用户名、邮箱、手机号 —— 用户不该被要求记住"我用哪个注册的"
+                    "identifier" to JsonPrimitive(account.trim()),
+                    "password" to JsonPrimitive(password),
+                )
+            ).toString()
+            val (code, text) = post("/unified-login", body, null)
+            if (code !in 200..299) return@withContext AuthResult.Failed(mapHttpError(code, text))
+            authorize(text)
+        }
+
+    // ── 注册 ──
+
+    /**
+     * 注册。
+     *
+     * [email] 参数**被刻意忽略**：这套后端的用户表以 username 为唯一键，没有 email 列。
+     * 不报错是因为界面可能是从 Supabase 那套切过来的，为一个用不上的字段阻断注册不合理。
+     * 但注释写在这里，免得以后有人以为这是 bug。
+     */
+    override suspend fun register(username: String, email: String, password: String): AuthResult =
+        withContext(Dispatchers.IO) {
+            val u = username.trim()
+            val body = JsonObject(
+                mapOf(
+                    "username" to JsonPrimitive(u),
+                    "password" to JsonPrimitive(password),
+                    // 没填显示名就用用户名，和后端默认行为一致
+                    "displayName" to JsonPrimitive(u),
+                )
+            ).toString()
+            val (code, text) = post("/register", body, null)
+            if (code !in 200..299) return@withContext AuthResult.Failed(mapHttpError(code, text))
+            authorize(text)
+        }
+
+    // ── 手机验证码 ──
+
+    override suspend fun sendPhoneOtp(phone: String): OtpResult = withContext(Dispatchers.IO) {
+        val body = JsonObject(
+            mapOf(
+                "phone" to JsonPrimitive(phone),
+                // 这个后端要显式说明用途，不同用途有不同模板与限速
+                "purpose" to JsonPrimitive("login"),
+            )
+        ).toString()
+        val (code, text) = post("/phone-send", body, null)
+        if (code !in 200..299) return@withContext OtpResult.Failed(mapHttpError(code, text))
+        OtpResult.Sent(phone)
+    }
+
+    override suspend fun verifyPhoneOtp(phone: String, token: String): AuthResult =
+        withContext(Dispatchers.IO) {
+            val body = JsonObject(
+                mapOf(
+                    "phone" to JsonPrimitive(phone),
+                    "code" to JsonPrimitive(token.trim()),
+                )
+            ).toString()
+            val (code, text) = post("/phone-login", body, null)
+            if (code !in 200..299) return@withContext AuthResult.Failed(mapHttpError(code, text))
+            authorize(text)
+        }
+
+    // ── 登出 ──
+
+    override suspend fun signOut(accessToken: String): Boolean = withContext(Dispatchers.IO) {
+        // 服务端登出失败不影响本地登出 —— 用户点了退出就必须退出
+        runCatching { post("/logout", "{}", accessToken) }
+            .getOrNull()?.let { (code, _) -> code in 200..299 } ?: false
+    }
+
+    // ── 内部 ──
+
+    /**
+     * 解析登录/注册响应。
+     *
+     * 这个后端的响应同时带 token 和 user，所以**不需要再调一次 /me**。
+     * 少一次往返在登录路径上是实打实的体验差别。
+     */
+    private fun authorize(text: String): AuthResult = runCatching {
+        val o = json.parseToJsonElement(text).jsonObject
+        val token = o.str("token")
+            ?: return AuthResult.Failed(AuthError.Malformed("响应缺少 token"))
+        val user = (o["user"] as? JsonObject)
+            ?: return AuthResult.Failed(AuthError.Malformed("响应缺少 user"))
+
+        val id = user.str("id")
+            ?: return AuthResult.Failed(AuthError.Malformed("user 缺少 id"))
+
+        // 账号名优先 displayName，退回 username
+        val displayName = user.str("displayName") ?: user.str("username")
+
+        val identity = LaaperIdentity(
+            userId = id,
+            // LAAPer 编号由服务端签发（LAAP-2026-XXXX）。拿不到时退回 uid 前 8 位，
+            // 而不是编一个假的 —— 编号的意义就在于它可验证。
+            laaperNo = o.str("laap_id") ?: id.take(8),
+            displayName = displayName,
+            avatarUrl = user.str("avatar"),
+            identityRoot = null,
+        )
+
+        AuthResult.Success(
+            AccountSession(
+                identity = identity,
+                accessToken = token,
+                // 服务端没有 refresh 端点，留空表示"不需要刷新"
+                refreshToken = null,
+                expiresAt = System.currentTimeMillis() + SESSION_TTL_MS,
+                isAnonymous = false,
+            )
+        )
+    }.getOrElse { e ->
+        AuthResult.Failed(AuthError.Malformed(e.message ?: "响应格式无法解析"))
+    }
+
+    private fun mapHttpError(code: Int, text: String): AuthError {
+        val msg = extractMessage(text)
+        return when {
+            // 网络层失败没有状态码，用 -1 传上来（见 execute）
+            code == -1 -> AuthError.Network(msg ?: "网络不可用")
+            code == 401 || code == 403 -> AuthError.BadCredentials(msg)
+            code == 429 -> AuthError.RateLimited
+            else -> AuthError.Server(code, msg)
+        }
+    }
+
+    /** 这个后端的错误格式是 {ok:false, error:"..."}，不是 message。 */
+    private fun extractMessage(text: String): String? = runCatching {
+        val o = json.parseToJsonElement(text).jsonObject
+        o.str("error") ?: o.str("message")
+    }.getOrNull()
+
+    private fun post(path: String, json: String, bearer: String?): Pair<Int, String> {
+        val req = Request.Builder()
+            .url(apiBase + path)
+            .post(json.toRequestBody(JSON_MEDIA))
+            .apply { if (bearer != null) header("Authorization", "Bearer $bearer") }
+            .build()
+        return execute(req)
+    }
+
+    private fun execute(req: Request): Pair<Int, String> = try {
+        client.newCall(req).execute().use { resp -> resp.code to (resp.body?.string() ?: "") }
+    } catch (e: IOException) {
+        // 网络失败没有 HTTP 状态码：用 -1 表示，让上层能区分"没连上"和"服务端拒绝"
+        -1 to (e.message ?: "network error")
+    }
+
+    companion object {
+        /** 小黄云上的账号服务。换域名只改这一处。 */
+        const val DEFAULT_API_BASE = "https://www.mobile.laap.cn/api/auth"
+
+        /**
+         * 会话有效期，与服务端 SESSION_TTL_MS 保持一致（30 天）。
+         *
+         * 服务端没有 refresh 端点，所以这个值只用于界面上提示"还有多久要重新登录"，
+         * 不用于触发刷新。写错不会导致登录失效——真正的失效由服务端 401 决定。
+         */
+        private const val SESSION_TTL_MS = 30L * 24 * 3600 * 1000
+
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+}
+
+/** 与 LaapAuth 里同名但作用域不同：这里是 LcmAuth 的私有扩展。 */
+private fun JsonObject.str(key: String): String? =
+    runCatching {
+        this[key]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() && it != "null" }
+    }.getOrNull()

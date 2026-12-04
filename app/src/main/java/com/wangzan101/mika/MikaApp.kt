@@ -210,18 +210,25 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
      */
     val account: com.wangzan101.mika.account.AccountManager by lazy {
         val store = com.wangzan101.mika.account.AccountStore.create(this)
-        // 账号后端二选一：
-        //   默认走 LAAP 统一身份（主站那套账号）——一份账号通行官网/网关/App；
-        //   旧的 Supabase 路径保留，在 local.properties 里设 laaper.auth.backend=supabase 可切回。
-        // 为什么不直接删旧的：已有的手机 OTP 用户需要能继续登，切得太急等于让人丢账号。
-        val backend = if (BuildConfig.LAAP_ACCOUNT_BACKEND.equals("supabase", ignoreCase = true)) {
-            com.wangzan101.mika.account.SupabaseAuth(
+        // 账号后端三选一：
+        //   lcm（默认） —— 小黄云那套 mobile.laap.cn/api/auth，能力最全（手机验证码+密码）；
+        //   laap      —— laap.cn 的 Convex（只有邮箱密码，没有手机验证码）；
+        //   supabase  —— 早期自建那套，**后端域名已不存在**，只为兼容存量配置保留。
+        //
+        // 切换方式：local.properties 里写 laaper.auth.backend=lcm|laap|supabase。
+        //
+        // 为什么默认切成 lcm：Supabase 项目已经连不上（DNS 查不到），
+        // 而 laap.cn 那套没有手机号 —— 国内用户默认习惯就是手机号。
+        val backend = when (BuildConfig.LAAP_ACCOUNT_BACKEND.lowercase()) {
+            "supabase" -> com.wangzan101.mika.account.SupabaseAuth(
                 baseUrl = BuildConfig.SUPABASE_URL,
                 anonKey = BuildConfig.SUPABASE_ANON_KEY,
             )
-        } else {
-            com.wangzan101.mika.account.LaapAuth(
+            "laap" -> com.wangzan101.mika.account.LaapAuth(
                 apiBase = BuildConfig.LAAP_AUTH_API,
+            )
+            else -> com.wangzan101.mika.account.LcmAuth(
+                apiBase = BuildConfig.LCM_AUTH_API,
             )
         }
         com.wangzan101.mika.account.AccountManager(

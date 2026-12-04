@@ -107,10 +107,13 @@ android {
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"${configOf("supabase.anonKey", "SUPABASE_ANON_KEY") ?: ""}\"")
         buildConfigField("String", "SUPABASE_PROJECT_REF", "\"${configOf("supabase.projectRef", "SUPABASE_PROJECT_REF") ?: ""}\"")
 
-        // LAAP 统一身份（主站账号）。默认就走这条：一份账号通行官网 / 网关 / App。
-        // 想切回旧的 Supabase 路径：local.properties 里写 laaper.auth.backend=supabase
-        buildConfigField("String", "LAAP_ACCOUNT_BACKEND", "\"${configOf("laaper.auth.backend", "LAAP_ACCOUNT_BACKEND") ?: "laap"}\"")
-        buildConfigField("String", "LAAP_AUTH_API", "\"${configOf("laap.auth.api", "LAAP_AUTH_API") ?: "https://www.laap.cn/api/v1/auth"}\"")  // 支付服务端地址（来自 local.properties，例如 http://192.168.10.167:8787）。
+        // 账号后端选择：lcm（默认，小黄云）/ laap（主站 Convex）/ supabase（已失效，仅为兼容保留）
+        // 默认切到 lcm 是因为：Supabase 项目域名已不存在，laap.cn 那套没有手机验证码。
+        buildConfigField("String", "LAAP_ACCOUNT_BACKEND", "\"${configOf("laaper.auth.backend", "LAAP_ACCOUNT_BACKEND") ?: "lcm"}\"")
+        buildConfigField("String", "LAAP_AUTH_API", "\"${configOf("laap.auth.api", "LAAP_AUTH_API") ?: "https://www.laap.cn/api/v1/auth"}\"")
+        // 小黄云（Cloudflare Pages Functions + D1）上的账号服务。
+        // 能力最全：手机验证码 + 密码 + 统一登录（用户名/邮箱/手机号都行）。
+        buildConfigField("String", "LCM_AUTH_API", "\"${configOf("lcm.auth.api", "LCM_AUTH_API") ?: "https://www.mobile.laap.cn/api/auth"}\"")  // 支付服务端地址（来自 local.properties，例如 http://192.168.10.167:8787）。
   // 为空时订阅页会提示「未配置支付服务」，不会假装能付款。
   buildConfigField("String", "PAYMENT_BASE", "\"${configOf("payment.baseUrl", "PAYMENT_BASE") ?: ""}\"")
   // 下单接口的 Bearer token（与服务端 PAY_API_TOKEN 一致）。

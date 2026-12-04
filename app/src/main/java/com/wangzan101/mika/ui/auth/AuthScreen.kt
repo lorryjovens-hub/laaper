@@ -461,7 +461,13 @@ private fun RegisterEntry(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val emailOk = email.contains("@") && email.contains(".") && email.length >= 6
+    // 不同后端的注册凭据不一样：
+    //   lcm（小黄云）—— 用户名 + 密码就够了，用户表以 username 为唯一键
+    //   laap / supabase —— 要求邮箱
+    // 界面按能力渲染，而不是让用户白填一个用不上的字段。
+    val needsEmail = account.backendKind != "lcm"
+
+    val emailOk = !needsEmail || (email.contains("@") && email.contains(".") && email.length >= 6)
     val canSubmit = username.length >= 2 && emailOk && password.length >= 8 && !busy
 
     Column {
@@ -484,25 +490,27 @@ private fun RegisterEntry(
             )
         }
 
-        Spacer(Modifier.height(14.dp))
-        Text("邮箱", color = c.ink3, fontSize = 12.sp, letterSpacing = 1.sp)
-        Spacer(Modifier.height(10.dp))
-        FieldShell {
-            BasicTextField(
-                value = email,
-                onValueChange = { email = it.trim() },
-                singleLine = true,
-                textStyle = LocalTextStyle.current.copy(color = c.ink, fontSize = 17.sp),
-                cursorBrush = SolidColor(c.ink),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                modifier = Modifier.fillMaxWidth(),
-                decorationBox = { inner ->
-                    if (email.isEmpty()) {
-                        Text("name@example.com", color = c.ink3.copy(alpha = 0.5f), fontSize = 17.sp)
-                    }
-                    inner()
-                },
-            )
+        if (needsEmail) {
+            Spacer(Modifier.height(14.dp))
+            Text("邮箱", color = c.ink3, fontSize = 12.sp, letterSpacing = 1.sp)
+            Spacer(Modifier.height(10.dp))
+            FieldShell {
+                BasicTextField(
+                    value = email,
+                    onValueChange = { email = it.trim() },
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(color = c.ink, fontSize = 17.sp),
+                    cursorBrush = SolidColor(c.ink),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    modifier = Modifier.fillMaxWidth(),
+                    decorationBox = { inner ->
+                        if (email.isEmpty()) {
+                            Text("name@example.com", color = c.ink3.copy(alpha = 0.5f), fontSize = 17.sp)
+                        }
+                        inner()
+                    },
+                )
+            }
         }
 
         Spacer(Modifier.height(14.dp))
