@@ -172,33 +172,51 @@ class LcmAuth(
     /**
      * 解析登录/注册响应。
      *
-     * 这个后端的响应同时带 token 和 user，所以**不需要再调一次 /me**。
-     * 少一次往返在登录路径上是实打实的体验差别。
+     * 这个后端的响应同时带 token 和 user，**大多数情况下不需要再调 /me**。
+     *
+     * 但有一条实测出来的例外（2026-11-12）：`/unified-login` 走主源 Convex 登录时，
+     * 响应里**不返回 laap_id** —— 而 `/me` 里有（`LAAP-2026-0006`）。
+     * 不补这一次请求的话，用户会拿到 “ac1c59ad” 这种 uid 前 8 位当编号，
+     * 而他真实的 LAAPer 编号是 LAAP-2026-0006。编号是身份，不能将错就错。
+     *
+     * 所以：**只有缺 laap_id 时才补请求**，不是每次登录都多跑一趟。
      */
-    private fun authorize(text: String): AuthResult = runCatching {
-        val o = json.parseToJsonElement(text).jsonObject
-        val token = o.str("token")
-            ?: return AuthResult.Failed(AuthError.Malformed("响应缺少 token"))
-        val user = (o["user"] as? JsonObject)
-            ?: return AuthResult.Failed(AuthError.Malformed("响应缺少 user"))
+    private suspend fun authorize(text: String): AuthResult {
+        val parsed = runCatching {
+            val o = json.parseToJsonElement(text).jsonObject
+            val token = o.str("token")
+            val user = o["user"] as? JsonObject
+            val id = user?.str("id")
+            if (token == null || user == null || id == null) null
+            else Triple(token, user, id)
+        }.getOrNull()
+            ?: return AuthResult.Failed(AuthError.Malformed("响应缺少 token 或 user"))
 
-        val id = user.str("id")
-            ?: return AuthResult.Failed(AuthError.Malformed("user 缺少 id"))
+        val (token, user, id) = parsed
+        var laapId = runCatching {
+            json.parseToJsonElement(text).jsonObject.str("laap_id")
+        }.getOrNull()
 
-        // 账号名优先 displayName，退回 username
-        val displayName = user.str("displayName") ?: user.str("username")
+        // 主源登录路径不返 laap_id，补一次 /me —— 编号必须是真的那个
+        var avatar = user.str("avatar")
+        if (laapId.isNullOrBlank()) {
+            fetchMe(token)?.let { me ->
+                laapId = me.laapId
+                if (avatar.isNullOrBlank()) avatar = me.avatar
+            }
+        }
 
         val identity = LaaperIdentity(
             userId = id,
-            // LAAPer 编号由服务端签发（LAAP-2026-XXXX）。拿不到时退回 uid 前 8 位，
-            // 而不是编一个假的 —— 编号的意义就在于它可验证。
-            laaperNo = o.str("laap_id") ?: id.take(8),
-            displayName = displayName,
-            avatarUrl = user.str("avatar"),
+            // 拿不到编号时退回 uid 前 8 位，而不是编一个假的 ——
+            // 编号的意义就在于它可验证。
+            laaperNo = laapId?.takeIf { it.isNotBlank() } ?: id.take(8),
+            displayName = user.str("displayName") ?: user.str("username"),
+            avatarUrl = avatar,
             identityRoot = null,
         )
 
-        AuthResult.Success(
+        return AuthResult.Success(
             AccountSession(
                 identity = identity,
                 accessToken = token,
@@ -208,9 +226,19 @@ class LcmAuth(
                 isAnonymous = false,
             )
         )
-    }.getOrElse { e ->
-        AuthResult.Failed(AuthError.Malformed(e.message ?: "响应格式无法解析"))
     }
+
+    /** 补查一次用户资料。只在响应缺 laap_id 时调，失败不影响登录。 */
+    // 不包 withContext：调用方（authorize）已经跑在 Dispatchers.IO 上了
+    private suspend fun fetchMe(token: String): MeInfo? = runCatching {
+        val (code, text) = get("/me", token)
+        if (code !in 200..299) return@runCatching null
+        val u = json.parseToJsonElement(text).jsonObject["user"] as? JsonObject
+            ?: return@runCatching null
+        MeInfo(laapId = u.str("laap_id"), avatar = u.str("avatar"))
+    }.getOrNull()
+
+    private data class MeInfo(val laapId: String?, val avatar: String?)
 
     private fun mapHttpError(code: Int, text: String): AuthError {
         val msg = extractMessage(text)
@@ -243,6 +271,15 @@ class LcmAuth(
     } catch (e: IOException) {
         // 网络失败没有 HTTP 状态码：用 -1 表示，让上层能区分"没连上"和"服务端拒绝"
         -1 to (e.message ?: "network error")
+    }
+
+    private fun get(path: String, bearer: String?): Pair<Int, String> {
+        val req = Request.Builder()
+            .url(apiBase + path)
+            .get()
+            .apply { if (bearer != null) header("Authorization", "Bearer $bearer") }
+            .build()
+        return execute(req)
     }
 
     companion object {

@@ -281,8 +281,61 @@ class LcmAuthTest {
                 """{"ok":true,"token":"t","user":{"id":"abcdef1234567890","username":"x"}}"""
             )
         )
+        // 缺 laap_id 时会补调 /me —— 这次 /me 也拿不到，才退回 uid
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true,"user":{"id":"abcdef1234567890"}}"""))
         val r = auth().signInWithPassword("x", "y") as AuthResult.Success
         assertEquals("abcdef12", r.session.identity.laaperNo)
+    }
+
+    @Test
+    fun `主源登录不返 laap_id 时补调 me 拿到真编号`() = runTest {
+        // 这是线上实测出来的真问题（2026-11-12）：
+        // /unified-login 走 Convex 主源登录时，响应里没有 laap_id，但 /me 里有。
+        // 不补这一次，用户会拿到 uid 前 8 位，而他真实编号是 LAAP-2026-0006。
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {"ok":true,"token":"tok-convex","identitySource":"convex",
+                 "user":{"id":"ac1c59ad-d63d-41e0-838a-c07f7d7f0b0b","username":"lorry","displayName":"lorry"}}
+                """.trimIndent()
+            )
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {"ok":true,"user":{"id":"ac1c59ad-d63d-41e0-838a-c07f7d7f0b0b","username":"lorry",
+                 "displayName":"lorry","role":"admin","phone":"17744637667",
+                 "laap_id":"LAAP-2026-0006","avatar":"/api/avatar?u=ac1c59ad"}}
+                """.trimIndent()
+            )
+        )
+
+        val r = auth().signInWithPassword("lorry", "pw") as AuthResult.Success
+
+        assertEquals("LAAP-2026-0006", r.session.identity.laaperNo)
+        // 头像也从 /me 补上了
+        assertEquals("/api/avatar?u=ac1c59ad", r.session.identity.avatarUrl)
+
+        // 确认真的补了一次 /me
+        server.takeRequest() // /unified-login
+        val meReq = server.takeRequest()
+        assertEquals("/api/auth/me", meReq.path)
+    }
+
+    @Test
+    fun `响应已带 laap_id 时不额外调 me`() = runTest {
+        // 每次登录都多跑一趟 /me 是浪费：手机登录路径的响应本来就有 laap_id
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"ok":true,"token":"t","user":{"id":"u-1","username":"x"},"laap_id":"LAAP-2026-0099"}"""
+            )
+        )
+        val r = auth().signInWithPassword("x", "y") as AuthResult.Success
+        assertEquals("LAAP-2026-0099", r.session.identity.laaperNo)
+
+        server.takeRequest() // /unified-login
+        // 第二个请求应该是 null（没发出过）
+        assertNull(server.takeRequest(1, java.util.concurrent.TimeUnit.MILLISECONDS))
     }
 
     @Test
