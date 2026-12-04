@@ -39,7 +39,12 @@ class LcmAuthTest {
         server.shutdown()
     }
 
-    private fun auth() = LcmAuth(apiBase = server.url("/api/auth").toString().trimEnd('/'))
+    private fun auth() = LcmAuth(
+        apiBase = server.url("/api/auth").toString().trimEnd('/'),
+        // 测试里显式开启：这些用例验的是「服务端能力实现对不对」，
+        // 而默认关闭是产品层的安全开关（服务端还是 mock 短信），两者不是一回事。
+        phoneOtpEnabled = true,
+    )
 
     // ── 能力声明 ──────────────────────────────────────────
 
@@ -368,3 +373,4 @@ class LcmAuthTest {
         {"ok":true,"token":"tok","user":{"id":"u-1","username":"x","displayName":"X"},"laap_id":"LAAP-AGENT-00001"}
     """.trimIndent()
 }
+

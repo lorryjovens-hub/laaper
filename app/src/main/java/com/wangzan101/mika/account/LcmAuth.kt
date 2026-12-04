@@ -61,6 +61,18 @@ import java.util.concurrent.TimeUnit
 class LcmAuth(
     /** 账号服务根地址。留空视为未配置，App 退化为纯本地模式。 */
     private val apiBase: String = DEFAULT_API_BASE,
+    /**
+     * 手机验证码登录开关。
+     *
+     * **默认关**，不是因为没有能力，而是因为服务端现在跑在 mock 短信模式：
+     * `/phone-send` 会把验证码直接回显在响应里（`debugCode`）。
+     * 那意味着任何人知道你手机号，就能直接登你的账号。
+     *
+     * 把这个开关写死在代码里「永远关」是错的——能力是真的，缺的只是一条配置。
+     * 所以做成参数：服务端配好真短信（SMS_PROVIDER=aliyun）之后，
+     * 把 LCM_PHONE_LOGIN_ENABLED 改成 true 就能开，不用改逻辑。
+     */
+    private val phoneOtpEnabled: Boolean = false,
     private val client: OkHttpClient = defaultClient(),
 ) : AuthBackend {
 
@@ -71,8 +83,11 @@ class LcmAuth(
     /** 有凭据的账号体系：没有"点一下就开个号"。 */
     override val supportsAnonymous: Boolean get() = false
 
-    /** **关键区别**：这个后端真的有手机验证码（Cloudflare Functions + D1 那套）。 */
-    override val supportsPhoneOtp: Boolean get() = true
+    /**
+     * 这个后端**有能力**做手机验证码，但当前服务端是 mock 短信模式，
+     * 验证码会明文回显，所以默认不开。见构造参数 [phoneOtpEnabled] 的说明。
+     */
+    override val supportsPhoneOtp: Boolean get() = phoneOtpEnabled
 
     override val supportsRegister: Boolean get() = true
 
@@ -134,6 +149,9 @@ class LcmAuth(
     // ── 手机验证码 ──
 
     override suspend fun sendPhoneOtp(phone: String): OtpResult = withContext(Dispatchers.IO) {
+        if (!phoneOtpEnabled) return@withContext OtpResult.Failed(
+            AuthError.NotSupported("短信服务尚未开通，请用密码登录")
+        )
         val body = JsonObject(
             mapOf(
                 "phone" to JsonPrimitive(phone),
@@ -148,6 +166,9 @@ class LcmAuth(
 
     override suspend fun verifyPhoneOtp(phone: String, token: String): AuthResult =
         withContext(Dispatchers.IO) {
+            if (!phoneOtpEnabled) return@withContext AuthResult.Failed(
+                AuthError.NotSupported("短信服务尚未开通，请用密码登录")
+            )
             val body = JsonObject(
                 mapOf(
                     "phone" to JsonPrimitive(phone),

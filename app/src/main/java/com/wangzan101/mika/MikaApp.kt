@@ -229,6 +229,10 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
             )
             else -> com.wangzan101.mika.account.LcmAuth(
                 apiBase = BuildConfig.LCM_AUTH_API,
+                // 服务端还是 mock 短信时不能开 —— 验证码会明文回显，
+                // 等于任何人知道手机号就能登别人账号。详见 LcmAuth 构造参数说明。
+                // buildConfigField("boolean", ...) 生成的就是 Boolean，不用再转
+                phoneOtpEnabled = BuildConfig.LCM_PHONE_LOGIN_ENABLED,
             )
         }
         com.wangzan101.mika.account.AccountManager(

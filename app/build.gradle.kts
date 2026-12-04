@@ -113,7 +113,11 @@ android {
         buildConfigField("String", "LAAP_AUTH_API", "\"${configOf("laap.auth.api", "LAAP_AUTH_API") ?: "https://www.laap.cn/api/v1/auth"}\"")
         // 小黄云（Cloudflare Pages Functions + D1）上的账号服务。
         // 能力最全：手机验证码 + 密码 + 统一登录（用户名/邮箱/手机号都行）。
-        buildConfigField("String", "LCM_AUTH_API", "\"${configOf("lcm.auth.api", "LCM_AUTH_API") ?: "https://www.mobile.laap.cn/api/auth"}\"")  // 支付服务端地址（来自 local.properties，例如 http://192.168.10.167:8787）。
+        buildConfigField("String", "LCM_AUTH_API", "\"${configOf("lcm.auth.api", "LCM_AUTH_API") ?: "https://www.mobile.laap.cn/api/auth"}\"")
+        // 手机验证码登录开关。默认 false：服务端现在跑在 mock 短信模式，
+        // 验证码会明文回显在响应里（debugCode），开了等于任何人知道手机号就能登别人账号。
+        // 配好真短信（服务端 SMS_PROVIDER=aliyun）后把它改成 true 即可。
+        buildConfigField("boolean", "LCM_PHONE_LOGIN_ENABLED", "${configOf("lcm.phoneLogin", "LCM_PHONE_LOGIN_ENABLED") ?: "false"}")  // 支付服务端地址（来自 local.properties，例如 http://192.168.10.167:8787）。
   // 为空时订阅页会提示「未配置支付服务」，不会假装能付款。
   buildConfigField("String", "PAYMENT_BASE", "\"${configOf("payment.baseUrl", "PAYMENT_BASE") ?: ""}\"")
   // 下单接口的 Bearer token（与服务端 PAY_API_TOKEN 一致）。
