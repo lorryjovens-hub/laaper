@@ -1,0 +1,57 @@
+Laaper
+Copyright 2026 LAAP
+
+================================================================================
+本产品是 Mika 的修改版本，不是 Mika 官方发行版。
+This product is a MODIFIED version of Mika. It is NOT an official Mika release.
+================================================================================
+
+上游项目 / Upstream:
+  Mika
+  Copyright 2026 wangzan101
+  https://github.com/wangzan101/Mika
+  Licensed under the Apache License, Version 2.0
+
+本修改版 / This modified version:
+  Copyright 2026 LAAP
+  Licensed under the Apache License, Version 2.0 (see LICENSE)
+
+--------------------------------------------------------------------------------
+修改说明（Apache-2.0 §4(b) 要求的显著修改声明）
+Description of modifications
+
+1. 应用身份（applicationId）
+   com.wangzan101.mika  ->  org.laap.laaper
+   代码包名（namespace）保持上游值不变，仅更安装身份，以便与本产品共存、
+   使用独立签名与独立数据目录。
+
+2. 品牌
+   - 应用名称：Mika -> Laaper
+   - 启动图标与关于页图形：换成 LAAP 品牌字标
+   - 关于页外部链接：上游作者 / X 群聊 -> LAAP 站点
+   - 更新检查来源：上游 Mika 发布页 -> 本项目自己的发布页
+     （避免把上游官方包当作本产品更新安装进来）
+
+3. 新增（上游没有的部分）
+   - supabase/migrations/  多租户数据模型与行级安全（RLS）策略
+   - supabase/tests/       多租户隔离验证
+   - docs/                 本产品的架构与账号方案文档
+   - tools/make_laaper_icon.py  品牌图标生成脚本
+
+4. 规划中（尚未合入）
+   - 接入 LAAP 认知层：关系模型、记忆库、自我连续性
+
+--------------------------------------------------------------------------------
+未改动的部分
+Unmodified
+
+- 许可证文件 LICENSE 原样保留
+- licenses/THIRD_PARTY_NOTICES.md 与各第三方组件许可原样保留
+- 上游的作者署名在本文件中保留
+
+--------------------------------------------------------------------------------
+上游 NOTICE 原文
+Original upstream NOTICE
+
+Mika
+Copyright 2026 wangzan101

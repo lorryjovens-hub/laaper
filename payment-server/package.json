@@ -1,0 +1,19 @@
+{
+  "name": "laaper-payment-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Laaper 支付宝收款服务端 —— 下单、验签、异步通知、订单状态机",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "test": "node --no-warnings smoke.mjs && node --no-warnings smoke-channel.mjs && node --no-warnings smoke-multiapp.mjs && node --no-warnings smoke-upgrade.mjs && node --no-warnings smoke-http.mjs && node --no-warnings smoke-entitlement.mjs && node --no-warnings smoke-notify.mjs && node --no-warnings smoke-wechat.mjs && node --no-warnings smoke-wechat-login.mjs && node --no-warnings smoke-wechat-auth.mjs && node --no-warnings smoke-wechat-notify.mjs && node --no-warnings smoke-multichannel.mjs"
+  },
+  "dependencies": {
+    "alipay-sdk": "^4.14.0",
+    "express": "^4.21.2"
+  }
+}

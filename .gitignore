@@ -1,0 +1,45 @@
+.superpowers/
+build/
+.gradle/
+local.properties
+*.apk
+.idea/
+*.iml
+.DS_Store
+*.local.txt
+.kotlin/
+
+# 本地 Agent 工作树与历史安装包
+.claude/
+dist/
+.omc/
+
+# 给 AI 编程助手的本地规则,只留在本机
+CLAUDE.md
+
+# Computer CLI build and test artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ── 密钥与凭据（仓库是 PUBLIC，这些东西永远不能进 git）──
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+keys/
+
+# ── 支付服务运行数据（订单库、日志）──
+payment-server/data/
+payment-server/*.db
+payment-server/*.db-*
+*.sqlite
+*.sqlite3
+
+# ── 构建产物与依赖 ──
+node_modules/
+*.log
