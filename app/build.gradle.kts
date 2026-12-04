@@ -26,9 +26,68 @@ val localProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
+/**
+ * 构参：优先 local.properties，其次环境变量。
+ *
+ * CI（GitHub Actions）里没有 local.properties（它被 gitignore 了），只能靠环境变量注入。
+ * 本地开发反过来：写 local.properties 更方便。两边都能用，不用在构建脚本里写 if (isCI)。
+ */
+fun configOf(propKey: String, envKey: String): String? =
+    localProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(envKey)?.takeIf { it.isNotBlank() }
+
+/**
+ * 版本号。
+ *
+ * 默认值是本地开发用的；发版时 CI 传 -PciVersionCode=N -PciVersionName=X.Y.Z 覆盖。
+ * 为什么不在 CI 里 sed 改源码：改源码会让提交哈希与构建产物对不上，
+ * 而且回写文件容易在并发构建时互相踩。
+ */
+val buildVersionCode: Int =
+    providers.gradleProperty("ciVersionCode").orNull?.toIntOrNull() ?: 1
+val buildVersionName: String =
+    providers.gradleProperty("ciVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.0"
+
+/**
+ * 发布签名。
+ *
+ * 找 keystore.properties（本地）或环境变量（CI）。都没有时退回 debug 签名——
+ * 这样本地 `./gradlew assembleRelease` 仍能出一个能装的包。
+ *
+ * ⚠️ 两边签名必须一致，否则自动更新装不上去（Android 拒绝不同签名的覆盖安装）。
+ */
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val releaseStoreFile: String? =
+    keystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("LAAPER_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val hasReleaseKeystore = releaseStoreFile != null && rootProject.file(releaseStoreFile).exists()
+
 android {
     namespace = "com.wangzan101.mika"
     compileSdk = 36
+
+    /**
+     * 发布签名。
+     *
+     * 只有真存在 keystore 时才创建这个配置，不然 Gradle 会在配置阶段就去读
+     * 一个不存在的文件而直接失败（本地没配密钥的人连 debug 都编不了）。
+     */
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFile!!)
+                storePassword = keystoreProps.getProperty("storePassword")
+                    ?: System.getenv("LAAPER_KEYSTORE_PASSWORD")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                    ?: System.getenv("LAAPER_KEY_ALIAS")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+                    ?: System.getenv("LAAPER_KEY_PASSWORD")
+            }
+        }
+    }
 
     defaultConfig {
         // Laaper 自己的安装身份。namespace(代码包名)保持上游值不动:
@@ -37,26 +96,26 @@ android {
         applicationId = "org.laap.laaper"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = buildVersionCode
+        versionName = buildVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         buildConfigField("String", "UPSTREAM_NAME", "\"Mika\"")
         buildConfigField("String", "UPSTREAM_AUTHOR", "\"wangzan101\"")
-        // Supabase 配置（来自 local.properties；缺失时为空串，App 自动退化为纯本地模式）
-        buildConfigField("String", "SUPABASE_URL", "\"${localProps.getProperty("supabase.url") ?: ""}\"")
-        buildConfigField("String", "SUPABASE_ANON_KEY", "\"${localProps.getProperty("supabase.anonKey") ?: ""}\"")
-        buildConfigField("String", "SUPABASE_PROJECT_REF", "\"${localProps.getProperty("supabase.projectRef") ?: ""}\"")
+        // Supabase 配置（本地读 local.properties，CI 读环境变量；都缺时为空串，App 退化为纯本地模式）
+        buildConfigField("String", "SUPABASE_URL", "\"${configOf("supabase.url", "SUPABASE_URL") ?: ""}\"")
+        buildConfigField("String", "SUPABASE_ANON_KEY", "\"${configOf("supabase.anonKey", "SUPABASE_ANON_KEY") ?: ""}\"")
+        buildConfigField("String", "SUPABASE_PROJECT_REF", "\"${configOf("supabase.projectRef", "SUPABASE_PROJECT_REF") ?: ""}\"")
 
         // LAAP 统一身份（主站账号）。默认就走这条：一份账号通行官网 / 网关 / App。
         // 想切回旧的 Supabase 路径：local.properties 里写 laaper.auth.backend=supabase
-        buildConfigField("String", "LAAP_ACCOUNT_BACKEND", "\"${localProps.getProperty("laaper.auth.backend") ?: "laap"}\"")
-        buildConfigField("String", "LAAP_AUTH_API", "\"${localProps.getProperty("laap.auth.api") ?: "https://www.laap.cn/api/v1/auth"}\"")  // 支付服务端地址（来自 local.properties，例如 http://192.168.10.167:8787）。
+        buildConfigField("String", "LAAP_ACCOUNT_BACKEND", "\"${configOf("laaper.auth.backend", "LAAP_ACCOUNT_BACKEND") ?: "laap"}\"")
+        buildConfigField("String", "LAAP_AUTH_API", "\"${configOf("laap.auth.api", "LAAP_AUTH_API") ?: "https://www.laap.cn/api/v1/auth"}\"")  // 支付服务端地址（来自 local.properties，例如 http://192.168.10.167:8787）。
   // 为空时订阅页会提示「未配置支付服务」，不会假装能付款。
-  buildConfigField("String", "PAYMENT_BASE", "\"${localProps.getProperty("payment.baseUrl") ?: ""}\"")
+  buildConfigField("String", "PAYMENT_BASE", "\"${configOf("payment.baseUrl", "PAYMENT_BASE") ?: ""}\"")
   // 下单接口的 Bearer token（与服务端 PAY_API_TOKEN 一致）。
   // 注意：这不是密钥，它只防未授权调用；真正防伪的是服务端验签。
-  buildConfigField("String", "PAYMENT_TOKEN", "\"${localProps.getProperty("payment.token") ?: ""}\"")
+  buildConfigField("String", "PAYMENT_TOKEN", "\"${configOf("payment.token", "PAYMENT_TOKEN") ?: ""}\"")
         // 关于页版本号后的 Beta 标记;出正式版时改成 false
         buildConfigField("boolean", "BETA", "true")
     }
@@ -89,6 +148,18 @@ android {
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("eval/tasks"))
 
     buildTypes {
+        // 发布版：有 keystore 就用真签名，没有就退回 debug。
+        //
+        // 为什么必须有签名：Android 拒绝用不同签名覆盖安装已装应用。
+        // 自动更新靠的就是“同一个签名 + 更高 versionCode”，缺一样就装不上去。
+        getByName("release") {
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
+        }
+
         // 真机验收时并排安装,保留发行版和用户数据;默认构建标识不变。
         if (providers.gradleProperty("devInstall").isPresent) getByName("debug") {
             applicationIdSuffix = ".dev"

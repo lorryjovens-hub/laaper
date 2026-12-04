@@ -1,0 +1,185 @@
+name: Release APK
+
+# 打标签即发版：git tag v0.1.1 && git push origin v0.1.1
+# 也可以在 Actions 页面手动触发，指定版本号。
+#
+# 产物会被 App 的「检查更新」直接读取：
+#   UpdateChecker → api.github.com/repos/lorryjovens-hub/Laaper/releases/latest
+#   Releases.kt  → 从 assets 里挑 -arm64.apk 或全架构 apk
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（不带 v，如 0.1.1）'
+        required: true
+        type: string
+      notes:
+        description: '更新说明（留空则自动生成）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          # shallow 只取最新提交即可；GIT_HASH 只需要 HEAD
+          fetch-depth: 1
+
+      - name: 配置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 配置 Android SDK
+        uses: android-actions/setup-android@v3
+
+      # ── 版本号 ────────────────────────────────────────────
+      # versionName 来自 tag（手动触发时来自输入）；
+      # versionCode 用 GitHub run_number —— 它保证单调递增，
+      # 这是自动更新能装上更高版本的前提。不能用语义化版本算，
+      # 因为重建同一个 tag 时会算出相同值，导致装不上去。
+      - name: 解析版本号
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW="${{ inputs.version }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${RAW#v}"
+          # 只允许数字和点，防止把非法字符塞进 versionName
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::版本号格式不对：$VERSION（要 x.y.z）"
+            exit 1
+          fi
+          echo "name=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "解析结果：versionName=$VERSION versionCode=${{ github.run_number }}"
+
+      # ── 签名 ──────────────────────────────────────────────
+      # keystore 以 base64 存在 Secrets 里，构建时解码到临时目录。
+      #
+      # ⚠️ 必须与已安装版本用同一个 keystore，否则 Android 拒绝覆盖安装，
+      #    用户只能卸载重装（数据全丢）。
+      - name: 还原签名密钥
+        env:
+          KEYSTORE_B64: ${{ secrets.LAAPER_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::warning::没有配置 LAAPER_KEYSTORE_B64，将退回 debug 签名"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/keys"
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/keys/laaper.jks"
+          ls -la "$RUNNER_TEMP/keys/"
+          echo "LAAPER_KEYSTORE_PATH=$RUNNER_TEMP/keys/laaper.jks" >> "$GITHUB_ENV"
+
+      - name: 缓存 Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: 构建 release APK
+        env:
+          LAAPER_KEYSTORE_PASSWORD: ${{ secrets.LAAPER_KEYSTORE_PASSWORD }}
+          LAAPER_KEY_ALIAS: ${{ secrets.LAAPER_KEY_ALIAS }}
+          LAAPER_KEY_PASSWORD: ${{ secrets.LAAPER_KEY_PASSWORD }}
+          # 运行时配置。没配时 App 会退化为纯本地模式，不影响安装。
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          PAYMENT_BASE: ${{ secrets.PAYMENT_BASE }}
+          PAYMENT_TOKEN: ${{ secrets.PAYMENT_TOKEN }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease \
+            -PciVersionName="${{ steps.ver.outputs.name }}" \
+            -PciVersionCode="${{ steps.ver.outputs.code }}" \
+            --no-daemon --console=plain
+
+      # ── 产物整理 ──────────────────────────────────────────
+      # splits 会产出两个包：全架构的 app-universal-release.apk
+      # 和只带 arm64 的 app-arm64-v8a-release.apk。
+      # 按 Releases.kt 的约定命名：-arm64.apk 是专用包，其余是通用包。
+      - name: 整理产物
+        id: apk
+        run: |
+          V="${{ steps.ver.outputs.name }}"
+          OUT="dist"
+          mkdir -p "$OUT"
+          found=0
+          for f in app/build/outputs/apk/release/*.apk; do
+            [ -e "$f" ] || continue
+            base=$(basename "$f")
+            case "$base" in
+              *universal*) cp "$f" "$OUT/Laaper-v${V}.apk"; found=1 ;;
+              *arm64*)     cp "$f" "$OUT/Laaper-v${V}-arm64.apk"; found=1 ;;
+              *)           cp "$f" "$OUT/Laaper-v${V}.apk"; found=1 ;;
+            esac
+          done
+          if [ "$found" = "0" ]; then
+            echo "::error::没有找到任何 APK 产物"
+            ls -R app/build/outputs/ || true
+            exit 1
+          fi
+          ls -lh "$OUT"
+          # 顺便生成 sha256，App 端会用 digest 校验
+          (cd "$OUT" && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          echo "dir=$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: 校验签名
+        run: |
+          APK=$(ls dist/*.apk | head -1)
+          echo "检查：$APK"
+          # apksigner 在 build-tools 里；找不到就跳过（不阻断发版）
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK" | head -8
+          else
+            echo "::warning::没找到 apksigner，跳过签名校验"
+          fi
+          # 包名和版本必须对，否则自动更新会装错包
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
+          if [ -n "$AAPT" ]; then
+            "$AAPT" dump badging "$APK" | grep -E "^package:" || true
+          fi
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.name }}
+          name: Laaper v${{ steps.ver.outputs.name }}
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+          generate_release_notes: ${{ inputs.notes == '' || inputs.notes == null }}
+          body: ${{ inputs.notes }}
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 保留产物（即使发版失败也能下载）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: laaper-v${{ steps.ver.outputs.name }}
+          path: dist/
+          retention-days: 14
