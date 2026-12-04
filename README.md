@@ -9,8 +9,41 @@
 | | |
 |---|---|
 | 安装身份 | `org.laap.laaper`（与上游 Mika 可共存） |
-| 当前版本 | 0.1.0（基于 Mika v0.1.33） |
-| 与上游差异 | 品牌、应用身份、更新源；新增多租户数据模型；规划接入 LAAP 认知层 |
+| 当前版本 | 0.1.1（基于 Mika v0.1.33） |
+| 最低系统 | Android 11（API 30） |
+| 下载 | [Releases](https://github.com/lorryjovens-hub/laaper/releases) |
+| 与上游差异 | 品牌、应用身份、更新源；新增多租户数据模型与双通道支付；接入 LAAP 认知层 |
+
+## Laaper 在 Mika 之上加了什么
+
+**账号与多租户**（`supabase/`）
+
+六张表 + Postgres RLS，隔离下沉到数据库层而不是靠应用层 `where`。
+LAAPer 编号自动签发。登录只是把记忆带到别的设备，**不开账号也能用全部功能**。
+
+**支付服务端**（`payment-server/`）
+
+渠道抽象层，路由层零渠道代码。
+
+- 支付宝：APP 支付，已开通
+- 微信支付：APIv3，自实现签名/验签/解密（官方无 Node SDK）
+- 双通道并存：订单的 `channel` 字段是唯一真相，历史订单不会被新默认通道处理
+- 256 项测试
+
+**自动更新**（`.github/workflows/release.yml`）
+
+打 tag 即发版：
+
+```bash
+git tag -a v0.1.2 -m "更新说明" && git push origin v0.1.2
+```
+
+CI 构建 → 签名 → 发 Release，App 下次检查更新就能收到。
+详见 [docs/自动更新.md](docs/自动更新.md)。
+
+**手机 ↔ 电脑**
+
+`LaapClient` 手写 SSE 解析直连 LAAP 认知引擎；硬件桌宠配对码 + 独立令牌。
 
 ---
 
