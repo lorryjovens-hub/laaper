@@ -100,6 +100,25 @@ PASS: 未认证角色被挡在 schema 外
 
 ---
 
+### 5. 界面截图测试（2026-11-02）
+
+**做成了什么**：改完 UI 不用装包、不用连手机、不用开模拟器，20~30 秒看到真界面。
+
+- 跑法：`.\tools\screenshot.ps1`（重拍基准图）/ `-Verify`（查界面有没有被改坏）
+- 基准图：`app/src/test/snapshots/images/`，**进版本库**，作为判定标准
+- 覆盖：登录页两屏（密码 / 手机号），因为初始阶段取决于后端 `supportsPhoneOtp`
+- 文档：`docs/dev/screenshot-test.md`
+
+**踩过并解决的**：
+
+1. **Paparazzi 版本被 Kotlin 元数据卡死**。Paparazzi 的 jar 由 Kotlin 编译，而编译器只能读不高于自己版本的元数据。alpha03+ 用 Kotlin 2.3.0，本项目 2.1.20 直接报 `metadata is 2.3.0, expected 2.1.0`；alpha02（Kotlin 2.1.21）是唯一兼容窗口。1.3.5 又读不懂 AGP 8.7.3 的 build properties。
+2. **“必须 JDK 21” 是误判**。为此下了 JDK 21，结果实测 Dragonwell 17.0.9 一样能渲染 —— 真正卡的只有 Kotlin 版本，跟 JVM 无关。脚本因此只要求 Java ≥ 17。
+3. **`recordPaparazziDebug` 默认跑全部 1400 个单测（4m44s）**，会被 78 个改品牌名遗留的旧断言拖成 FAILED（图其实拍出来了，但退出码是 1）。加 `--tests "*ScreenshotTest*"` 后 22 秒干净通过。
+
+**证据**：record 2/2 通过（29s / 22s）；`-Verify` 图一致退出码 0（18s）；故意把基准图换成 1x1 像素后退出码 1，且准确报出 `密码登录页 FAILED`。
+
+**顺带发现（未处理，属项目自身债）**：全量单测 1400 个里 **78 个失败**，根因是 Mika→Laaper 改名后测试里的期望值没同步（`ChatCopyTest` 断言 `回答 Mika 的问题`、实际 `回答 Laaper 的问题`；`StatusCopyTest` 同类）。跟本次改动无关，但跑全量 CI 前得先收拾干净。
+
 ## 待办（按优先级）
 
 ### P0.5 · 登录与付费（2026-11-09）

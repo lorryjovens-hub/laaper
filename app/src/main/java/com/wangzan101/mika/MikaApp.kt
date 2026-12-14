@@ -287,6 +287,20 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         )
     }
 
+    /**
+     * 「看电脑画面」的配置。
+     *
+     * **单独的密钥和单独的文件**，不和 [laapSettings] 共用：
+     * 那把钥匙能调工具，这把钥匙能看屏幕、能操作鼠标键盘，分量不一样。
+     * 共用一个文件会让「我只是想看画面」顺手把「能操作电脑」也带上。
+     */
+    val terminalSettings: com.wangzan101.mika.remote.laap.TerminalSettings by lazy {
+        com.wangzan101.mika.remote.laap.TerminalSettings(
+            file = java.io.File(filesDir, "laaper-terminal.bin"),
+            cipher = com.wangzan101.mika.settings.KeystoreKeyCipher("laaper-terminal"),
+        )
+    }
+
     val appAccess: com.wangzan101.mika.settings.AppAccessStore by lazy {
         com.wangzan101.mika.settings.AppAccessStore(java.io.File(filesDir, "app-access.json"))
     }

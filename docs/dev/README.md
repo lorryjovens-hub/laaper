@@ -23,6 +23,7 @@
 | 文档 | 讲什么 |
 | --- | --- |
 | [app-access.md](app-access.md) | 应用访问规则、主动分享授权与标准手机工具的限制边界 |
+| [screenshot-test.md](screenshot-test.md) | 在 JVM 上把 Compose 界面渲染成 PNG：跑法、为什么版本卡在 alpha02、加新截图的写法 |
 | [account-signin.md](account-signin.md) | 用账号登录模型服务商（不填 Key）的设计，以及明确不做的部分 |
 | [chatgpt-signin-check.md](chatgpt-signin-check.md) | 上手机之前，在电脑上用 App 同一套代码走一遍「用 ChatGPT 登录」 |
 | [remote-device-access-check.md](remote-device-access-check.md) | 远程亮屏与解锁的验证记录 |

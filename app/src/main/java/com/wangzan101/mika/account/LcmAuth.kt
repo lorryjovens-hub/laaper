@@ -133,15 +133,23 @@ class LcmAuth(
     override suspend fun register(username: String, email: String, password: String): AuthResult =
         withContext(Dispatchers.IO) {
             val u = username.trim()
+            val e = email.trim()
             val body = JsonObject(
                 mapOf(
                     "username" to JsonPrimitive(u),
+                    // 统一身份（Convex）的注册契约要求 email：它是官网上找回密码的唯一凭据。
+                    // 少了它服务端会直接 400「请填写邮箱」。
+                    "email" to JsonPrimitive(e),
                     "password" to JsonPrimitive(password),
                     // 没填显示名就用用户名，和后端默认行为一致
                     "displayName" to JsonPrimitive(u),
                 )
             ).toString()
-            val (code, text) = post("/register", body, null)
+            // 走 /unified-register 而不是 /register。
+            // 后者只写本地 D1，建出来的账号在 laap.cn 统一身份里没有 convex_id——
+            // 用户当天就会遇到「App 里注册完，官网登不上」。
+            // 两者的区别不是实现细节，是「这个账号到底归谁」。
+            val (code, text) = post("/unified-register", body, null)
             if (code !in 200..299) return@withContext AuthResult.Failed(mapHttpError(code, text))
             authorize(text)
         }
@@ -161,7 +169,14 @@ class LcmAuth(
         ).toString()
         val (code, text) = post("/phone-send", body, null)
         if (code !in 200..299) return@withContext OtpResult.Failed(mapHttpError(code, text))
-        OtpResult.Sent(phone)
+        // 服务端跑 mock 短信时（SMS_PROVIDER 未设或=mock）会把验证码放进 debugCode 回显。
+        // 这里读它**只为了在界面上提示**，不改变任何鉴权逻辑：
+        // 真接了短信之后响应里没这两个字段，devCode 自然是 null。
+        val dev = runCatching {
+            val o = json.parseToJsonElement(text).jsonObject
+            if (o["_mock"]?.jsonPrimitive?.content == "true") o.str("debugCode") else null
+        }.getOrNull()
+        OtpResult.Sent(phone, dev)
     }
 
     override suspend fun verifyPhoneOtp(phone: String, token: String): AuthResult =

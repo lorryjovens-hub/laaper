@@ -7,6 +7,10 @@ plugins {
     // Laaper 新增：account 包的 @Serializable 会话模型需要序列化编译器插件
     // （上游 app 模块没有用到 @Serializable，只有 core 模块启用了该插件）
     alias(libs.plugins.kotlin.serialization)
+    // 截图测试：把 Compose 界面在 JVM 上渲染成 PNG，不需要手机/模拟器。
+    // 用 2.0.0-alpha02 而不是最新的 alpha05.1，原因是 Kotlin 元数据版本（详见 libs.versions.toml）。
+    // JDK 17 实测可用，不强制 21。
+    alias(libs.plugins.paparazzi)
 }
 
 // 关于页上的构建编号:当前提交的短哈希;没有 git(如从源码包编译)时写 dev
@@ -217,6 +221,8 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
+    // Paparazzi 渲染 Compose 需要 tooling（它提供了 Preview/Composition 的运行时支撑）
+    testImplementation(libs.compose.ui.tooling)
     // 沙箱路径契约(core 的 testFixtures):AndroidSandbox 在 JVM 与真机上都跑同一套
     testImplementation(testFixtures(project(":core")))
     androidTestImplementation(testFixtures(project(":core")))

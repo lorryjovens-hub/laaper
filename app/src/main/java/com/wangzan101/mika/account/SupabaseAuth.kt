@@ -257,7 +257,17 @@ sealed interface BindResult {
 
 /** 发验证码的结果。 */
 sealed interface OtpResult {
-    data class Sent(val phone: String) : OtpResult
+    /**
+     * 验证码已经发出。
+     *
+     * [devCode] 只在服务端跑 mock 短信时非 null——那时验证码会随 HTTP 响应明文返回。
+     * 我们把它显示在界面上，省得测试时到处翻服务端日志。
+     * 生产接了真短信后这个字段永远是 null，界面自动回到「验证码已发到 138****」。
+     *
+     * 注意：**它不影响鉴权**。验证码对不对仍由服务端 `verifyCode()` 判定；
+     * 这里只决定要不要把服务端主动告诉我们的东西显示给人看。
+     */
+    data class Sent(val phone: String, val devCode: String? = null) : OtpResult
     data class Failed(val error: AuthError) : OtpResult
 }
 

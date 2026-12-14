@@ -48,6 +48,7 @@ import com.wangzan101.mika.account.AccountState
 import com.wangzan101.mika.ui.auth.AuthScreen
 import com.wangzan101.mika.ui.auth.SubscriptionScreen
 import com.wangzan101.mika.ui.hardware.HardwareScreen
+import com.wangzan101.mika.ui.mirror.MirrorScreen
 import com.wangzan101.mika.ui.remote.LaapRemoteScreen
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.about.Diagnostics
@@ -319,7 +320,9 @@ private fun MikaRoot(store: ProviderStore, monitor: SystemStatusMonitor, activit
                 onScreens = { nav.pushFromDrawer(Route.Screens) },
                 onHardware = { nav.pushFromDrawer(Route.Hardware) },
                 onLaapRemote = { nav.pushFromDrawer(Route.LaapRemote) },
+                onMirror = { nav.pushFromDrawer(Route.Mirror) },
                 onAbout = { nav.pushFromDrawer(Route.About) },
+                onAuth = { nav.pushFromDrawer(Route.Auth) },
                 updateAvailable = AboutCopy.drawerDot(updateState),
                 reopen = nav.reopenDrawer,
                 onReopened = nav::drawerReopened,
@@ -384,7 +387,27 @@ private fun MikaRoot(store: ProviderStore, monitor: SystemStatusMonitor, activit
             onSelect = { /* 支付通道未接通，先不向下传；接入后在此发起下单 */ },
         )
         Route.Hardware -> HardwareScreen(app.hardware, onBack = back)
-        Route.LaapRemote -> LaapRemoteScreen(app.laapSettings, onBack = back)
+        Route.LaapRemote -> LaapRemoteScreen(
+            app.laapSettings,
+            onBack = back,
+            onOpenMirror = { nav.push(Route.Mirror) },
+            onOpenMcp = { nav.push(Route.Mcp) },
+        )
+        // 「连电脑」的第三个通道：电脑上的 AI 助手反向连到这台手机（Mika 原生 MCP）。
+        Route.Mcp -> McpScreen(app.mcp, onBack = back)
+        Route.Mirror -> MirrorScreen(
+            settings = app.terminalSettings,
+            voice = app.voice,
+            onBack = back,
+            onSpeak = { text ->
+                // 说完的话直接进对话，并退回聊天页。
+                // 不在画面页里自己调模型：那会绕开对话上下文（之前的消息、
+                // 工具状态、语音引擎选择），行为会和聊天页不一致；
+                // 两套对话逻辑最终一定会走偏。
+                nav.back()
+                app.chat.send(text, check)
+            },
+        )
         Route.Models -> ModelsScreen(store, onBack = back, onOpenSpeech = { nav.push(Route.SpeechModel) })
         Route.SpeechModel -> SpeechModelScreen(store, onBack = back)
         Route.About -> AboutScreen(

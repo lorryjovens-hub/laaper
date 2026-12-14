@@ -88,4 +88,13 @@
     <string name="account_data_title">数据存在哪里</string>
     <string name="account_unavailable">当前版本未配置账号服务</string>
     <string name="account_working">处理中…</string>
+    <string name="account_status">状态</string>
+    <string name="account_sync">跨设备同步</string>
+    <string name="account_sync_available">可用</string>
+    <string name="account_bind_sent">已把确认信发到 %1$s，点开邮件里的链接即完成绑定。</string>
+    <string name="account_data_local">只在本机，加密保存</string>
+    <string name="account_data_cloud">本机为主副本，云端仅存密文备份</string>
+    <string name="account_data_note">服务端读不到你的记忆明文；密钥不离开这台设备。</string>
+    <string name="account_subscription">订阅</string>
+    <string name="account_subscription_desc">跨设备同步与云端备份；不订阅也能用全部本地功能</string>
 </resources>

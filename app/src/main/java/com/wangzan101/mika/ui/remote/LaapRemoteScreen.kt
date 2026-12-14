@@ -10,12 +10,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,6 +50,8 @@ import com.wangzan101.mika.ui.components.PillTone
 import com.wangzan101.mika.ui.components.StatusPill
 import com.wangzan101.mika.ui.theme.MikaTheme
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * 连接电脑上的 LAAP（Laaper 新增）。
@@ -63,7 +68,14 @@ import kotlinx.coroutines.launch
  * 3. **失败说人话。** 不显示 `IOException`，显示「连不上，检查电脑防火墙」。
  */
 @Composable
-fun LaapRemoteScreen(settings: LaapSettings, onBack: () -> Unit) {
+fun LaapRemoteScreen(
+    settings: LaapSettings,
+    onBack: () -> Unit,
+    /** 同一台电脑的另一条通道：看画面（8092）。 */
+    onOpenMirror: () -> Unit = {},
+    /** 反方向：电脑上的 AI 助手连到手机（Mika 原生 8765）。 */
+    onOpenMcp: () -> Unit = {},
+) {
     val c = MikaTheme.colors
     val config by settings.config.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -75,10 +87,37 @@ fun LaapRemoteScreen(settings: LaapSettings, onBack: () -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     var tools by remember { mutableStateOf<List<LaapClient.McpTool>>(emptyList()) }
 
+    // ── 远程干活（Laaper 新增）──────────────────────────────
+    //
+    // 这一块就是「让手机上能真的用电脑干活」的那个落点。
+    // 调的是电脑 LAAP Hub 上的 laap_remote_run / laap_remote_probe——
+    // 它们会把活派给真正连着的那台电脑，命令在那台机上执行，
+    // 结果原路回来。手机上不跑任何东西，只负责说和看。
+    var remoteInfo by remember { mutableStateOf<String?>(null) }
+    var probing by remember { mutableStateOf(false) }
+    var cmd by remember { mutableStateOf("") }
+    var running by remember { mutableStateOf(false) }
+    var cmdResult by remember { mutableStateOf<String?>(null) }
+    var cmdBad by remember { mutableStateOf(false) }
+
     // 真正活着的那个连接。为 null 表示没连。
     // 不用 LaapClient 的 State 流来驱动 UI：这一页只有“连了/没连”两种可观测状态，
     // 而 client 本身会被整套替换（改地址重连），持有流反而要处理旧实例的残留值。
     var client by remember { mutableStateOf<LaapClient?>(null) }
+
+    /** 读一次电脑状态。失败不报警——没配执行器时就是没有，如实说。 */
+    suspend fun probeRemote(target: LaapClient) {
+        probing = true
+        try {
+            val r = target.callTool("laap_remote_probe")
+            val t = target.textOf(r).trim()
+            remoteInfo = if (t.isBlank()) "电脑没返回状态" else t
+        } catch (e: Exception) {
+            remoteInfo = "读不到电脑状态：${e.message ?: e.javaClass.simpleName}"
+        } finally {
+            probing = false
+        }
+    }
 
     // 页面离开时断开：SSE 是长连接，留着就是一直耗电和流量
     DisposableEffect(Unit) {
@@ -187,10 +226,15 @@ fun LaapRemoteScreen(settings: LaapSettings, onBack: () -> Unit) {
                                 tools = fresh.cachedTools
                                 client = fresh
                                 message = "已连接，拿到 ${tools.size} 个工具"
+                                // 能连上就把电脑状态拉一次：用户接下来要派活，
+                                // 先让他看见那台机活着、磁盘还剩多少。
+                                probeRemote(fresh)
                             } else {
                                 fresh.close()
                                 client = null
                                 tools = emptyList()
+                                remoteInfo = null
+                                cmdResult = null
                                 message = "连不上。检查电脑是否在同一 Wi-Fi、8091 端口是否放行、令牌是否正确。"
                             }
                             busy = false
@@ -209,6 +253,8 @@ fun LaapRemoteScreen(settings: LaapSettings, onBack: () -> Unit) {
                             client?.close()
                             client = null
                             tools = emptyList()
+                            remoteInfo = null
+                            cmdResult = null
                             message = "已清除配置"
                         },
                     )
@@ -244,6 +290,165 @@ fun LaapRemoteScreen(settings: LaapSettings, onBack: () -> Unit) {
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // ══ 远程干活 ═══════════════════════════════════════
+        // 连上之后真正能用的东西。上面那些是“连没连上”，这里是“能不能干活”。
+        if (client != null) {
+            Spacer(Modifier.height(22.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("在电脑上干活", color = c.ink3, fontSize = 12.sp)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (probing) "读取中…" else "刷新",
+                    color = c.ink2,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier
+                        .padding(4.dp)
+                        .clickable(
+                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            val t = client
+                            if (t != null && !probing) scope.launch { probeRemote(t) }
+                        },
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+
+            GroupCard {
+                Column(Modifier.padding(14.dp)) {
+                    Text(
+                        remoteInfo ?: "还没读到电脑状态",
+                        color = if (remoteInfo != null) c.ink2 else c.ink3,
+                        fontSize = 11.5.sp,
+                        lineHeight = 17.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text("命令", color = c.ink3, fontSize = 12.sp)
+            Spacer(Modifier.height(8.dp))
+            Field(
+                value = cmd,
+                onChange = { cmd = it },
+                placeholder = "比如 echo hello 或 dir D:\\",
+                keyboardType = KeyboardType.Text,
+                mono = true,
+            )
+            Spacer(Modifier.height(10.dp))
+
+            MikaButton(
+                text = if (running) "执行中…" else "执行",
+                onClick = {
+                    val t = client
+                    val line = cmd.trim()
+                    if (t == null || line.isEmpty() || running) return@MikaButton
+                    running = true
+                    cmdBad = false
+                    cmdResult = null
+                    scope.launch {
+                        try {
+                            val args = buildJsonObject {
+                                put("command", line)
+                                put("timeout_s", 60)
+                            }
+                            val r = t.callTool("laap_remote_run", args)
+                            val text = t.textOf(r).trim()
+                            cmdResult = if (text.isBlank()) "执行了，但没有输出。" else text
+                            // 判失败看文本而不是看 isError：这一层拿到的是已经
+                            // 洗成人话的结果，“执行失败”开头就是真失败。
+                            cmdBad = cmdResult!!.contains("执行失败") ||
+                                cmdResult!!.contains("结果未知") ||
+                                cmdResult!!.contains("还没回来")
+                        } catch (e: Exception) {
+                            cmdBad = true
+                            cmdResult = "没能把命令发出去：${e.message ?: e.javaClass.simpleName}"
+                        } finally {
+                            running = false
+                        }
+                    }
+                },
+                enabled = !running && cmd.isNotBlank(),
+            )
+
+            cmdResult?.let { out ->
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black.copy(alpha = if (cmdBad) 0.34f else 0.26f))
+                        .border(
+                            1.dp,
+                            if (cmdBad) c.bad.copy(alpha = 0.45f) else c.edge.copy(alpha = 0.6f),
+                            RoundedCornerShape(10.dp),
+                        )
+                        .padding(12.dp),
+                ) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Text(
+                            out,
+                            color = if (cmdBad) c.bad else c.ink,
+                            fontSize = 11.5.sp,
+                            lineHeight = 17.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "命令在那台电脑上执行，手机只负责发和看。危险命令（如删盘）会在电脑那边直接拦住。",
+                color = c.ink3.copy(alpha = 0.7f),
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
+        }
+
+        // ── 同一台电脑的其它通道 ───────────────────────────
+        //
+        // 侧栏只剩这一个「连接电脑」入口。但「连电脑」实际有三件事：
+        //   8091  手机让电脑干活（本页）
+        //   8092  手机看电脑画面
+        //   8765  电脑上的 AI 助手连到手机（Mika 原生，反方向）
+        // 都归到这里，用户不用在侧栏里猜哪个入口对应哪件事。
+        Spacer(Modifier.height(22.dp))
+        Text("同一台电脑的其它通道", color = c.ink3, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        GroupCard {
+            Column(Modifier.padding(4.dp)) {
+                Row(
+                    Modifier.fillMaxWidth().clickable { onOpenMirror() }
+                        .padding(horizontal = 12.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("看电脑画面", color = c.ink, fontSize = 14.sp)
+                        Spacer(Modifier.height(2.dp))
+                        Text("实时画面、触控、按住说话", color = c.ink3, fontSize = 11.5.sp)
+                    }
+                    Text("›", color = c.ink3, fontSize = 20.sp)
+                }
+                Box(Modifier.padding(start = 12.dp).fillMaxWidth().height(1.dp)
+                    .background(c.edge.copy(alpha = 0.5f)))
+                Row(
+                    Modifier.fillMaxWidth().clickable { onOpenMcp() }
+                        .padding(horizontal = 12.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("电脑连接手机（Mika）", color = c.ink, fontSize = 14.sp)
+                        Spacer(Modifier.height(2.dp))
+                        Text("mika connect · 反方向，电脑上的助手连过来", color = c.ink3, fontSize = 11.5.sp)
+                    }
+                    Text("›", color = c.ink3, fontSize = 20.sp)
                 }
             }
         }

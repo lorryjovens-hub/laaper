@@ -135,6 +135,8 @@ import java.util.UUID
 import com.wangzan101.mika.core.tool.ToolIndex
 import com.wangzan101.mika.core.assembly.legacyNames
 import com.wangzan101.mika.core.assembly.toolDispatcher
+import com.wangzan101.mika.core.cap.mcp.McpConnection
+import com.wangzan101.mika.remote.laap.LaapBridge
 import com.wangzan101.mika.core.cap.web.WEB
 
 /**
@@ -706,7 +708,12 @@ class TaskRun(
                 store = (service.application as MikaApp).childRuns,
                 ownerAlive = { job?.isActive == true },
             ).also { children = it } else null
+            // 手机聊天 → 电脑：在「连接电脑」配了地址和令牌才把电脑上 LAAP 的工具挂给模型。
+            // 连不上就当作没有这条线（不打断本地任务），下次再试；没配置就不发任何请求。
+            val laapCfg = (service.application as MikaApp).laapSettings.config.value
+            val laapMcp = runCatching { LaapBridge.endpoint(laapCfg) }.getOrNull()
             val tools = toolDispatcher(accessedPhone, model.capabilities.vision, catalog, recordFrames = true, vision = vision?.let { VisionService(it, BitmapImageOps) },
+                mcpServers = laapMcp?.let { listOf(McpConnection(it)) }.orEmpty(),
                 // 设置里允许 Mika 改自己时,才把 settings_list、settings_set 发给模型
                 selfConfig = if (FeatureFlags.get(service).selfConfig()) {
                     com.wangzan101.mika.settings.SelfConfigImpl(FeatureFlags.get(service))

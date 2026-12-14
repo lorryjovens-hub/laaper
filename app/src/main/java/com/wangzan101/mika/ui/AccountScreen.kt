@@ -54,6 +54,9 @@ fun AccountScreen(
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var bindOpen by remember { mutableStateOf(false) }
+    // 绑定提示要格式化成模板，但 onBind 是普通 lambda，拿不到 stringResource，
+    // 所以在这里先取出来；直接写死中文会让英文系统上这一句变中文。
+    val bindSentTemplate = stringResource(R.string.account_bind_sent)
 
     fun run(block: suspend () -> String?) {
         if (busy) return
@@ -83,7 +86,7 @@ fun AccountScreen(
                     run {
                         when (val r = account.bindEmail(email)) {
                             is BindResult.EmailConfirmationSent -> {
-                                message = "已把确认信发到 ${r.email}，点开邮件里的链接即完成绑定。"
+                                message = bindSentTemplate.format(r.email)
                             }
                             is BindResult.Failed -> {
                                 message = r.error.userMessage()
@@ -114,11 +117,11 @@ fun AccountScreen(
             ListRow(
                 icon = null,
                 title = if (state is AccountState.SignedIn) {
-                    "本机为主副本，云端仅存密文备份"
+                    stringResource(R.string.account_data_cloud)
                 } else {
-                    "只在本机，加密保存"
+                    stringResource(R.string.account_data_local)
                 },
-                subtitle = "服务端读不到你的记忆明文；密钥不离开这台设备。",
+                subtitle = stringResource(R.string.account_data_note),
                 first = true,
             )
         }
@@ -129,8 +132,8 @@ fun AccountScreen(
             GroupCard {
                 ListRow(
                     icon = null,
-                    title = "订阅",
-                    subtitle = "跨设备同步与云端备份；不订阅也能用全部本地功能",
+                    title = stringResource(R.string.account_subscription),
+                    subtitle = stringResource(R.string.account_subscription_desc),
                     first = true,
                     onClick = onOpenSubscription,
                 ) { RowChevron() }
@@ -193,7 +196,7 @@ private fun SignedInPanel(
         ) {
             RowValue(identity.laaperNo.ifBlank { "—" })
         }
-        ListRow(icon = null, title = "状态") {
+        ListRow(icon = null, title = stringResource(R.string.account_status)) {
             if (state.isAnonymous) {
                 StatusPill(stringResource(R.string.account_status_anonymous), PillTone.Neutral)
             } else {
@@ -201,8 +204,8 @@ private fun SignedInPanel(
             }
         }
         if (state.canSync) {
-            ListRow(icon = null, title = "跨设备同步") {
-                StatusPill("可用", PillTone.Ok)
+            ListRow(icon = null, title = stringResource(R.string.account_sync)) {
+                StatusPill(stringResource(R.string.account_sync_available), PillTone.Ok)
             }
         }
     }

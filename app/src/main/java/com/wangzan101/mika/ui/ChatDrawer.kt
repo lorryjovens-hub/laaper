@@ -209,11 +209,15 @@ fun ChatDrawer(
     onSettings: () -> Unit,
     onOpen: (DrawerConversation) -> Unit,
     onAbout: () -> Unit = {},
+    /** LAAP 账号登录页（侧栏底部那一个入口）。 */
+    onAuth: () -> Unit = {},
     /** 硬件桌宠（ESP32）注册与权限页 */
     onHardware: () -> Unit = {},
     /** 连电脑上的 LAAP（MCP 客户端） */
     onLaapRemote: () -> Unit = {},
-    /** 有新版本:「关于 Mika」带小红点。 */
+    /** 看电脑画面（Terminal，可在上面直接说话） */
+    onMirror: () -> Unit = {},
+    /** 有新版本：底部「设置」带一个小红点（关于页里能更新）。 */
     aboutDot: Boolean = false,
     /** 长按一条存过的对话:在它原地弹出操作菜单(置顶、改名、删除);带上那一行在窗口里的位置和大小。 */
     onActions: (DrawerConversation, Rect) -> Unit = { _, _ -> },
@@ -247,6 +251,8 @@ fun ChatDrawer(
             // 硬件桌宠：与记忆、浏览器并列，都是「能连外部东西」的入口
             NavEntry(MikaIcons.Screens, "硬件桌宠", onClick = onHardware)
             NavEntry(MikaIcons.Desktop, "连接电脑", onClick = onLaapRemote)
+            // 不再单独给「看电脑画面」一个入口：它和「连接电脑」是同一台电脑的两通道（工具 / 画面）。
+            // 侧栏里摆两个只差几个字的项，用户得先猜哪个是哪个——入口数量不是能力数量。
             NavEntry(MikaIcons.Globe, stringResource(R.string.drawer_browser), onClick = onBrowser)
         }
         // 侧栏关着时列表只剩末尾那一项;打开时对话插在它前面,列表会按原来那一项停在最底下。最上面一项变了就回到顶上
@@ -293,8 +299,10 @@ fun ChatDrawer(
                 .padding(horizontal = 12.dp, vertical = 6.dp).testTag("drawer-footer"),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            NavEntry(MikaIcons.Gear, stringResource(R.string.settings_title), Modifier, onClick = onSettings)
-            NavEntry(MikaIcons.Info, AboutCopy.TITLE, Modifier, dot = aboutDot, onClick = onAbout)
+            NavEntry(MikaIcons.Gear, stringResource(R.string.settings_title), Modifier, dot = aboutDot, onClick = onSettings)
+            // 底部右边原本是「关于 Laaper」，换成登录：关于页仍在设置里（设置 → 关于），
+            // 登录是高频入口，该放在手边。
+            NavEntry(MikaIcons.User, "LAAP 登录", Modifier, onClick = onAuth)
         }
     }
 }
@@ -492,10 +500,14 @@ fun ChatWithDrawer(
     onScreens: () -> Unit = {},
     onSettings: () -> Unit,
     onAbout: () -> Unit = {},
+    /** LAAP 账号登录页（侧栏底部那一个入口） */
+    onAuth: () -> Unit = {},
     /** 硬件桌宠（ESP32）注册与权限页 */
     onHardware: () -> Unit = {},
     /** 连电脑上的 LAAP（MCP 客户端） */
     onLaapRemote: () -> Unit = {},
+    /** 看电脑画面（Terminal） */
+    onMirror: () -> Unit = {},
     /** 有新版本:侧栏「关于 Mika」带小红点。 */
     updateAvailable: Boolean = false,
     /** 从侧栏进去的页面刚退回来:当场打开侧栏,回到进去之前的样子。 */
@@ -594,7 +606,9 @@ fun ChatWithDrawer(
                     onScreens = { leave(onScreens) },
                     onHardware = { leave(onHardware) },
                     onLaapRemote = { leave(onLaapRemote) },
+                    onMirror = { leave(onMirror) },
                     onAbout = { leave(onAbout) },
+                    onAuth = { leave(onAuth) },
                     aboutDot = updateAvailable,
                     onActions = { item, bounds -> if (item.id != null) acting = item to bounds },
                     onOpen = { item ->

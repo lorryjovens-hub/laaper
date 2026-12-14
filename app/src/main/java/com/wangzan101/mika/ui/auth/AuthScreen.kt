@@ -232,7 +232,10 @@ fun AuthScreen(
                                                     throttle.record(e164)
                                                     stage = Stage.Code
                                                     countdown = 60
-                                                    hint = "验证码已发到 ${PhoneNumber.mask(phone)}"
+                                                    // 服务端还在 mock 短信时会把码直接给我们；
+                                                    // 显示出来，否则测试时每发一次都要去看服务端日志。
+                                                    hint = r.devCode?.let { "开发模式：验证码 $it（短信未接入，码直接显示）" }
+                                                        ?: "验证码已发到 ${PhoneNumber.mask(phone)}"
                                                     error = null
                                                 }
                                                 is OtpResult.Failed -> error = r.error.userMessage()
@@ -242,6 +245,8 @@ fun AuthScreen(
                                     }
                                 }
                             },
+                            onSwitchPassword = { stage = Stage.Password },
+                            onSwitchRegister = { stage = Stage.Register },
                         )
 
                         Stage.Password -> PasswordEntry(
@@ -271,6 +276,9 @@ fun AuthScreen(
                                         is OtpResult.Sent -> {
                                             throttle.record(e164)
                                             countdown = 60
+                                            if (r.devCode != null) {
+                                                hint = "开发模式：验证码 ${r.devCode}（短信未接入，码直接显示）"
+                                            }
                                             error = null
                                         }
                                         is OtpResult.Failed -> error = r.error.userMessage()
@@ -461,11 +469,15 @@ private fun RegisterEntry(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    // 不同后端的注册凭据不一样：
-    //   lcm（小黄云）—— 用户名 + 密码就够了，用户表以 username 为唯一键
-    //   laap / supabase —— 要求邮箱
-    // 界面按能力渲染，而不是让用户白填一个用不上的字段。
-    val needsEmail = account.backendKind != "lcm"
+    // 注册一律要邮箱。
+    //
+    // 原来 lcm 后端不要邮箱（本地用户表以 username 为唯一键），但那条路走的是
+    // /register——只写本地 D1，建出来的账号在 laap.cn 统一身份里没有 convex_id。
+    // 现在改走 /unified-register，主源（Convex）的契约是 username + email + password，
+    // 邮箱是官网上找回密码的唯一凭据，所以这里必须让用户填。
+    //
+    // 不按 backendKind 分支了：不管哪个后端，没有邮箱的账号都不是一个完整的账号。
+    val needsEmail = true
 
     val emailOk = !needsEmail || (email.contains("@") && email.contains(".") && email.length >= 6)
     val canSubmit = username.length >= 2 && emailOk && password.length >= 8 && !busy
@@ -665,7 +677,14 @@ private fun StaggeredIn(delayMs: Int, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun PhoneEntry(phone: String, onPhone: (String) -> Unit, busy: Boolean, onSend: () -> Unit) {
+private fun PhoneEntry(
+    phone: String,
+    onPhone: (String) -> Unit,
+    busy: Boolean,
+    onSend: () -> Unit,
+    onSwitchPassword: () -> Unit,
+    onSwitchRegister: () -> Unit,
+) {
     val c = MikaTheme.colors
     Column {
         Text("手机号", color = c.ink3, fontSize = 12.sp, letterSpacing = 1.sp)
@@ -699,7 +718,32 @@ private fun PhoneEntry(phone: String, onPhone: (String) -> Unit, busy: Boolean, 
             enabled = phone.length == 11 && !busy,
             onClick = onSend,
         )
+        // 这一屏必须有退路。
+        //
+        // 手机验证码一开，登录默认就落在这里。但「码发不出去」是真实会发生的事：
+        // 服务端还在 mock 短信（只有白名单号码能收到）、短信通道故障、号码填错。
+        // 没有下面两个入口，用户在这屏就是死路——只能卸载重装。
+        Spacer(Modifier.height(18.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            LinkText("用密码登录") { onSwitchPassword() }
+            LinkText("注册新账号") { onSwitchRegister() }
+        }
     }
+}
+
+/** 底部跳转链接。样式固定，不再让每个入口自己写一遍 clickable + indication。 */
+@Composable
+private fun LinkText(text: String, onClick: () -> Unit) {
+    val c = MikaTheme.colors
+    Text(
+        text,
+        color = c.ink3,
+        fontSize = 13.sp,
+        modifier = Modifier.clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+        ) { onClick() },
+    )
 }
 
 @Composable

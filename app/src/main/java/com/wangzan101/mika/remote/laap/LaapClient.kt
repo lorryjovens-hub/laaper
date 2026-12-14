@@ -297,9 +297,24 @@ class LaapClient(
             .header("Content-Type", "application/json")
         token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
 
-        val posted = runCatching {
-            client.newCall(builder.build()).execute().use { it.isSuccessful || it.code in 200..299 }
-        }.getOrDefault(false)
+        // ★ 必须切到 IO 线程。OkHttp 的 execute() 是阻塞调用；callTool 是从界面协程（主线程）
+        // 直接 await 的，不切线程就在 Android 上抛 NetworkOnMainThreadException ——
+        // 之前日志里那句“POST tools/call 失败”的真因就是这个（connect 包了 withContext(IO)，
+        // callTool 没有，所以握手/工具列表都正常，只有真正调工具时全挂）。
+        val posted = withContext(Dispatchers.IO) {
+            runCatching {
+                client.newCall(builder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val bodyText = runCatching { resp.body?.string()?.take(200) }.getOrNull()
+                        android.util.Log.w("LaapClient", "POST $method → HTTP ${resp.code} ${bodyText ?: ""}")
+                    }
+                    resp.isSuccessful || resp.code in 200..299
+                }
+            }.onFailure { e ->
+                // 只打“POST 失败”看不出是网络异常还是服务端拒了——这两件事方向完全不同。
+                android.util.Log.w("LaapClient", "POST $method 异常: ${e.javaClass.simpleName}: ${e.message}")
+            }.getOrDefault(false)
+        }
 
         if (!posted) {
             android.util.Log.w("LaapClient", "POST $method 失败: $ep")

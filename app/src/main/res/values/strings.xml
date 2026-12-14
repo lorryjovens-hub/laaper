@@ -79,7 +79,7 @@
     <string name="account_local_desc">Your data stays on this device, encrypted. An account only adds cross-device sync and backup — it never unlocks features.</string>
     <string name="account_enable">Turn on account</string>
     <string name="account_enable_desc">Creates a private space for you, no email needed. You can bind an email later.</string>
-    <string name="account_laaper_no">LAAAPer number</string>
+    <string name="account_laaper_no">LAAPer number</string>
     <string name="account_status_anonymous">Anonymous</string>
     <string name="account_status_bound">Email bound</string>
     <string name="account_bind_email">Bind email</string>
@@ -89,4 +89,13 @@
     <string name="account_data_title">Where your data lives</string>
     <string name="account_unavailable">Account service is not configured in this build</string>
     <string name="account_working">Working…</string>
+    <string name="account_status">Status</string>
+    <string name="account_sync">Cross-device sync</string>
+    <string name="account_sync_available">Available</string>
+    <string name="account_bind_sent">Confirmation sent to %1$s. Open the link in the email to finish binding.</string>
+    <string name="account_data_local">On this device only, encrypted</string>
+    <string name="account_data_cloud">This device is the primary copy; the cloud holds only an encrypted backup</string>
+    <string name="account_data_note">The server cannot read your memories in plain text; the key never leaves this device.</string>
+    <string name="account_subscription">Subscription</string>
+    <string name="account_subscription_desc">Cross-device sync and cloud backup; every local feature works without a subscription</string>
 </resources>
