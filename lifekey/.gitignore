@@ -1,0 +1,7 @@
+*.vault
+.life.lock
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
