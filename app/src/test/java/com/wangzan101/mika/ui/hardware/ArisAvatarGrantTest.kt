@@ -19,4 +19,16 @@ class ArisAvatarGrantTest {
             "https://avatar.example/change#$fixture",
             "https://avatar.example/avatar").forEach { assertNull(avatarGrant(it)) }
     }
+
+    @Test fun serializesOnlyVerifiedMotionFields() {
+        assertEquals("2,68,70,15", motionCsv(2, 68, 70, 15))
+        assertEquals("0,0,0,0", motionCsv(0, 0, 0, 0))
+        assertEquals("3,100,100,15", motionCsv(3, 100, 100, 15))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsUnknownProfile() { motionCsv(4, 68, 70, 15) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsUnknownFlags() { motionCsv(1, 68, 70, 16) }
 }
