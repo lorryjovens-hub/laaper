@@ -82,6 +82,7 @@ fun HardwareScreen(store: HardwareStore, onBack: () -> Unit) {
     }
 
     PageScaffold("硬件桌宠", onBack) {
+        ArisAvatarCard()
 
         Spacer(Modifier.height(8.dp))
         GroupCard {
