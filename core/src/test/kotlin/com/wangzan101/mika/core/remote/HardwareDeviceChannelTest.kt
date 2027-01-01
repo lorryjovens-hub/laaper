@@ -6,6 +6,7 @@ import com.wangzan101.mika.core.device.DeviceAccessStore
 import com.wangzan101.mika.core.device.DeviceCredential
 import com.wangzan101.mika.core.device.DeviceState
 import com.wangzan101.mika.core.device.CredentialKind
+import com.wangzan101.mika.core.device.CredentialProbe
 import com.wangzan101.mika.core.mcp.FakeRemoteTasks
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -48,7 +49,7 @@ class HardwareDeviceChannelTest {
         override suspend fun state() = DeviceState(true, false, false, false, true, true)
         override suspend fun wake(): Boolean { writes++; return true }
         override suspend fun dismiss(): Boolean { writes++; return true }
-        override suspend fun credentialReady(kind: CredentialKind) = false
+        override suspend fun probeCredential(kind: CredentialKind): CredentialProbe? = CredentialProbe(false)
         override suspend fun enter(credential: DeviceCredential): Boolean { writes++; return true }
     }
 
