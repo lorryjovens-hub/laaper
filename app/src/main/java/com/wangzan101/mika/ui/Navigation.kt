@@ -27,7 +27,7 @@ import com.wangzan101.mika.ui.theme.MikaMotion
 import com.wangzan101.mika.ui.theme.MikaTheme
 
 /** App 里的页面。对话是根页面,其余都从它(或从设置)进去,返回时回到进来的那一页。 */
-enum class Route { Chat, Settings, Memory, Skills, Plans, Browser, Files, Run, Source, PhoneSetup, Models, Usage, SpeechModel, VoiceModel, ImageModel, Welcome, ModelSetup, About, License, UpdateMirrors, Teach, Calls, Report, Playback, Persona, VoiceCatalog, RealtimeVoice, VoiceServices, CallMode, CallThink, VoiceCall, VideoModel, VoicePacks, MiniApps, Skydive, Screens, Account, Auth, Subscription, Hardware, LaapRemote, Mirror, Mcp }
+enum class Route { Chat, Settings, Memory, Skills, Plans, Browser, Files, Run, Source, PhoneSetup, Models, Usage, SpeechModel, VoiceModel, ImageModel, Welcome, ModelSetup, About, License, UpdateMirrors, Teach, Calls, Report, Playback, Persona, VoiceCatalog, RealtimeVoice, VoiceServices, CallMode, CallThink, VoiceCall, VideoModel, VoicePacks, MiniApps, Skydive, Account, Auth, Subscription, Hardware, LaapRemote, Mirror }
 
 /** 页面的整体样式。 */
 enum class PageStyle {
@@ -47,7 +47,7 @@ val Route.style: PageStyle
         Route.VoicePacks, Route.VoiceServices, Route.VoiceCatalog, Route.RealtimeVoice, Route.CallMode, Route.CallThink,
         Route.Persona, Route.About, Route.License, Route.UpdateMirrors, Route.Browser, Route.Files, Route.Memory, Route.Skills,
         Route.Plans, Route.MiniApps, Route.PhoneSetup, Route.Teach, Route.Calls,
-        Route.Account, Route.Auth, Route.Subscription, Route.Hardware, Route.LaapRemote, Route.Mcp,
+        Route.Account, Route.Auth, Route.Subscription, Route.Hardware, Route.LaapRemote,
         -> PageStyle.PlainList
         Route.Chat, Route.Welcome, Route.ModelSetup, Route.VoiceCall, Route.Run, Route.Source,
         Route.Report, Route.Playback, Route.Skydive, Route.Mirror,

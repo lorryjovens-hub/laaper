@@ -293,7 +293,7 @@ class TaskRun(
      * 这次任务接上的全部外部 MCP 端点,交给 toolDispatcher 的就这一份。别的来源(以后的扩展等)也提供这类端点时在这里拼上,
      * 不给 toolDispatcher 另加参数;各来源连上的都要归任务的 ResourceScope,收尾时一起关。
      */
-    internal fun mcpEndpoints(): List<com.wangzan101.mika.core.cap.mcp.McpConnection> = buildList {
+    internal suspend fun mcpEndpoints(): List<com.wangzan101.mika.core.cap.mcp.McpConnection> = buildList {
         mcpConnections?.let { addAll(it.connections) }
         // 手机聊天 → 电脑（Laaper 新增）：在「连接电脑」配了地址和令牌才把电脑上 LAAP 的工具挂给模型。
         // 连不上就当作没有这条线（不打断本地任务）；没配置就不发任何请求。
