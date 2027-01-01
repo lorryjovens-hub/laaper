@@ -8,8 +8,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.wangzan101.mika.ChineseUi
 import com.wangzan101.mika.MikaApp
-import com.wangzan101.mika.core.record.RunEvent
-import com.wangzan101.mika.record.RunStore
+import com.wangzan101.mika.core.run.record.RunEvent
+import com.wangzan101.mika.record.RunRecordStore
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertArrayEquals
@@ -21,6 +21,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import com.wangzan101.mika.settings.ui.models.use
+import com.wangzan101.mika.task.ui.RunTimelineScreen
+import com.wangzan101.mika.task.ui.RunTimelineViewModel
 
 @RunWith(AndroidJUnit4::class)
 class OtlpSendDeviceTest {
@@ -30,7 +33,7 @@ class OtlpSendDeviceTest {
     @Test fun confirmedSendSurvivesCollapseAndActivityRecreation() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val dir = Files.createTempDirectory(context.cacheDir.toPath(), "test-otlp").toFile()
-        val runs = RunStore(dir, { null }, keep = 1, clock = System::currentTimeMillis) { it }
+        val runs = RunRecordStore(dir, { null }, keep = 1, clock = System::currentTimeMillis) { it }
         val runId = runs.open("OTLP test").use { it.runId }
         val store = (context.applicationContext as MikaApp).detailedTraces.store
         try {

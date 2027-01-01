@@ -1,6 +1,7 @@
 package com.wangzan101.mika.core.cap.web
 
 import com.wangzan101.mika.core.model.Part
+import com.wangzan101.mika.core.model.takeWhole
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -39,7 +40,7 @@ private const val TEXT_DEFAULT_CHARS = 4_000
 private const val WAIT_DEFAULT_MS = 5_000
 
 /** 这些错误一出现整个脚本就停:剩下的动作不再做,交回模型。 */
-private val FATAL = setOf("confirmation_required", "guard_stopped", "handed_over", "tab_crashed", "no_tab_open")
+private val FATAL = setOf(com.wangzan101.mika.core.run.ManualControl.CHANGED, "confirmation_required", "guard_stopped", "handed_over", "tab_crashed", "no_tab_open")
 
 /**
  * 一次 web_script 的 `mika.*` 调用:校验参数、计上限、翻译成工具调用交给 [sub](子步编号 `<callId>.<n>`),
@@ -61,7 +62,7 @@ internal class ScriptCalls(private val callId: String, private val sub: SubActio
     private fun tool(verb: Verb): String = tools.nameOf(verb, WEB)!!
 
     override fun log(text: String) {
-        if (logs.size < MAX_LOGS) logs += text.take(MAX_LOG_CHARS) else droppedLogs++
+        if (logs.size < MAX_LOGS) logs += text.takeWhole(MAX_LOG_CHARS) else droppedLogs++
     }
 
     override suspend fun call(op: String, args: JsonObject): JsonObject {
@@ -180,7 +181,7 @@ internal class ScriptCalls(private val callId: String, private val sub: SubActio
         val maxChars = int(args, "maxChars", 1, textMax) ?: return bad("maxChars must be 1-$textMax")
         if (reads >= SCRIPT_MAX_READS) stop("limit_exceeded", "the script reached its limit of $SCRIPT_MAX_READS reads")
         reads++
-        steps += buildJsonObject { put("n", ++n); put("op", op); put("selector", selector.take(100)); put("ok", true) }
+        steps += buildJsonObject { put("n", ++n); put("op", op); put("selector", selector.takeWhole(100)); put("ok", true) }
         val mode = when {
             op == "text" -> "text"
             fields == listOf("count") -> "count"
@@ -212,7 +213,7 @@ internal class ScriptCalls(private val callId: String, private val sub: SubActio
                 run is ScriptRun.Done -> {
                     put("ok", true); put("endedBy", "return")
                     val v = run.valueJson
-                    put("result", v?.take(EVAL_RESULT_MAX_CHARS) ?: "null")
+                    put("result", v?.takeWhole(EVAL_RESULT_MAX_CHARS) ?: "null")
                     put("truncated", (v?.length ?: 0) > EVAL_RESULT_MAX_CHARS)
                 }
                 run is ScriptRun.Navigated -> {

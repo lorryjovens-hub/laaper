@@ -5,7 +5,6 @@
     <string name="metrics_act">操作</string>
     <string name="metrics_other">その他(待機、再試行)</string>
     <string name="metrics_title">実行の統計</string>
-    <string name="metrics_sub">最近の実行の所要時間、モデルとのやり取りの回数、トークン</string>
     <string name="metrics_empty">実行の統計はまだありません。Laaper に何かお願いすると、ここに記録されます。</string>
     <string name="metrics_note">このスマホでの直近 %1$d 回の実行だけを集計しています。時間は Laaper が作業を始めたときから数え、初回の反応は、何をしているかが最初に見えたときです。</string>
     <string name="metrics_copy">JSON をコピー</string>
@@ -25,7 +24,8 @@
     <string name="metrics_output_tokens">出力トークン</string>
     <string name="usage_cached">キャッシュヒット</string>
     <string name="metrics_no_usage">使用量の報告なし</string>
-    <string name="metrics_all_calls">モデルへのすべてのリクエスト</string>
+    <string name="metrics_all_calls">すべての論理モデル呼び出し</string>
+    <string name="metrics_all_http_calls">すべての HTTP リクエスト</string>
     <plurals name="metrics_all_calls_value">
         <item quantity="other">%1$d(補助的な呼び出しと再試行を含む)</item>
     </plurals>

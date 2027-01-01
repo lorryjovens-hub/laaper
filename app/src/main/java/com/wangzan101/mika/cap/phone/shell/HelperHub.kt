@@ -1,5 +1,6 @@
 package com.wangzan101.mika.cap.phone.shell
 
+import com.wangzan101.mika.diag.MikaLog
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -7,17 +8,24 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
+import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import com.wangzan101.mika.cap.phone.PhoneServices
-import com.wangzan101.mika.core.shell.HandoffNonces
-import com.wangzan101.mika.core.shell.HelperHandoff
-import com.wangzan101.mika.core.shell.HelperRestoreReport
-import com.wangzan101.mika.core.shell.NonceSlots
-import com.wangzan101.mika.core.shell.NonceStore
+import com.wangzan101.mika.core.device.shell.HandoffDiagnostics
+import com.wangzan101.mika.core.device.shell.HandoffNonces
+import com.wangzan101.mika.core.device.shell.HelperHandoff
+import com.wangzan101.mika.core.device.shell.HelperRestoreReport
+import com.wangzan101.mika.core.device.shell.NonceSlots
+import com.wangzan101.mika.core.device.shell.NonceStore
+import com.wangzan101.mika.shell.shellCall
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import android.os.ParcelFileDescriptor
 import java.io.IOException
 import com.wangzan101.mika.shell.IMikaShell
@@ -27,10 +35,14 @@ import com.wangzan101.mika.shell.IMikaShell
  * 由 [com.wangzan101.mika.cap.phone.PhoneServices] 建一份(助手只认一个进程里的一个落点),
  * [BuiltinShellConnection] 和看门狗都看它的 [shell]。
  */
-class HelperHub(context: Context) {
+class HelperHub internal constructor(
+    context: Context,
+    private val directoryStore: com.wangzan101.mika.settings.DeviceDirectoryStore = com.wangzan101.mika.settings.DeviceDirectoryStore.get(context),
+    initialShell: IMikaShell? = null,
+) {
     private val app = context.applicationContext
 
-    private val _shell = MutableStateFlow<IMikaShell?>(null)
+    private val _shell = MutableStateFlow<IMikaShell?>(initialShell)
     /** 现在手里的助手接口;助手进程死了就变回 null。 */
     val shell: StateFlow<IMikaShell?> = _shell.asStateFlow()
 
@@ -38,18 +50,81 @@ class HelperHub(context: Context) {
     /** 助手交接时报来的「Mika 被杀后由它拉起来」的记录(诊断信息用);没拉过为 null。 */
     val restores: StateFlow<HelperRestoreReport?> = _restores.asStateFlow()
 
+    private val handoffDiagnostics = HandoffDiagnostics()
+
+    /** 本次启动尝试的交接拒绝;不含口令、Binder、包路径或具体 UID。 */
+    val lastHandoffRejection: String? get() = handoffDiagnostics.lastRejection
+
     /** 经助手代连本进程的 WebView 调试套接字;助手不在时抛 IOException,助手拒绝或连不上为 null。 */
     fun openDevtoolsSocket(endpoint: String): ParcelFileDescriptor? {
         val sh = shell.value ?: throw IOException("phone helper is not running")
         return sh.openDevtoolsSocket(endpoint)
     }
 
+    private val deviceFilesLock = Any()
+    private val deviceFilesSession = java.util.UUID.randomUUID().toString()
+    private val detachScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
+    /** Revoke a previously installed policy even if the user never opens Download again. */
+    fun syncDownload() = synchronized(deviceFilesLock) {
+        val policy = directoryStore.download()
+        runCatching {
+            shell.value?.setDeviceFilePolicy(DEVICE_FILE_POLICY_PROTOCOL, deviceFilesSession, policy.revision, policy.enabled)
+        }
+        Unit
+    }
+
+    private fun policyStatus(status: String) = Bundle().apply { putString("status", status) }
+
+    /** Reinstall the current policy before each operation, including after a reconnect. */
+    private inline fun deviceFileCall(block: (IMikaShell) -> Bundle): Bundle = synchronized(deviceFilesLock) {
+        val sh = shell.value ?: return@synchronized policyStatus("helper_unavailable")
+        val policy = directoryStore.download()
+        if (!policy.enabled) return@synchronized policyStatus("policy_disabled")
+        val ack = try {
+            sh.setDeviceFilePolicy(DEVICE_FILE_POLICY_PROTOCOL, deviceFilesSession, policy.revision, policy.enabled)
+        } catch (_: Exception) {
+            val alive = runCatching { sh.asBinder().pingBinder() }.getOrDefault(false)
+            return@synchronized policyStatus(if (alive) "helper_incompatible" else "helper_unavailable")
+        }
+        when (DeviceFilePolicySync.classify(
+            protocol = ack?.getInt("protocol", 0),
+            status = ack?.getString("status"),
+            session = ack?.getString("session"),
+            revision = ack?.getLong("revision", -1),
+            expectedSession = deviceFilesSession,
+            expectedRevision = policy.revision,
+            enabled = policy.enabled,
+        )) {
+            DeviceFilePolicySync.Synced -> Unit
+            DeviceFilePolicySync.Unsynced -> return@synchronized policyStatus("policy_unsynced")
+            DeviceFilePolicySync.Incompatible -> return@synchronized policyStatus("helper_incompatible")
+        }
+        if (policy != directoryStore.download()) return@synchronized policyStatus("policy_changed")
+        val response = block(sh)
+        if (shell.value !== sh || directoryStore.download() != policy) {
+            response.getParcelable<ParcelFileDescriptor>("fd")?.close()
+            policyStatus("policy_changed")
+        } else response
+    }
+
+    fun listFiles(afterName: String?, limit: Int): Bundle = deviceFileCall { it.listFiles(afterName, limit) }
+
+    fun searchFiles(name: String?, extension: String?, after: Long, before: Long, results: Int, entries: Int, timeout: Int): Bundle =
+        deviceFileCall { it.searchFiles(name, extension, after, before, results, entries, timeout) }
+
+    /** 成功时调用方须关闭返回的 fd。 */
+    fun openFile(name: String): Bundle = deviceFileCall { it.openFile(name) }
+
     /** 交给助手的本进程令牌:Mika 进程一死,助手就从它的死亡通知得知,撤掉 Mika 留下的改动。 */
     private val token = Binder()
     private val nonces: HandoffNonces by lazy { HandoffNonces(PrefsNonceStore(app), SystemClock::elapsedRealtime, System::currentTimeMillis) }
 
     /** 经 adbd 起新助手前调:这个一次性口令经 exec 流的标准输入交给助手。 */
-    fun issueLaunchNonce(): String = nonces.issueLaunch()
+    fun issueLaunchNonce(): String {
+        handoffDiagnostics.launchStarted()
+        return nonces.issueLaunch()
+    }
 
     /** 写进「用电脑启动」脚本的一次性口令(见 [HandoffNonces.usbNonce]);交接走的是同一个 [offer]。 */
     fun usbNonce(): String = nonces.usbNonce()
@@ -60,7 +135,10 @@ class HelperHub(context: Context) {
     /** 解除配对:口令全部作废(还活着的助手下次交接会被拒绝并退出),手里的接口也放掉。 */
     fun forget() {
         nonces.clear()
-        _shell.value = null
+        handoffDiagnostics.clear()
+        synchronized(deviceFilesLock) {
+            _shell.value = null
+        }
     }
 
     /**
@@ -77,24 +155,27 @@ class HelperHub(context: Context) {
             helperApk = extras?.getString(HelperHandoff.KEY_APK),
             appApk = app.applicationInfo.sourceDir,
             hasBinder = binder != null,
-        )?.let { return reject(it) }
+        )?.let { return reject(callingUid, it) }
         val gate = nonces
         val nonce = extras?.getString(HelperHandoff.KEY_NONCE)
         // 口令不对就不碰对方给的 Binder
-        if (!gate.matches(nonce)) return reject(HelperHandoff.Reject.BadNonce)
+        if (!gate.matches(nonce)) return reject(callingUid, HelperHandoff.Reject.BadNonce)
         val shell = IMikaShell.Stub.asInterface(binder!!)
-        val ids = runCatching { shell.identity() }.getOrNull()
+        val ids = shellCall("identity", null) { shell.identity() }
         if (ids == null || ids.size < 2 || ids[0] != callingUid || ids[1] != callingPid) {
-            return reject(HelperHandoff.Reject.BinderElsewhere)
+            return reject(callingUid, HelperHandoff.Reject.BinderElsewhere)
         }
-        val next = gate.accept(nonce) ?: return reject(HelperHandoff.Reject.BadNonce)
+        val next = gate.accept(nonce) ?: return reject(callingUid, HelperHandoff.Reject.BadNonce)
         try {
-            binder.linkToDeath({ _shell.compareAndSet(shell, null) }, 0)
+            binder.linkToDeath({ synchronized(deviceFilesLock) { _shell.compareAndSet(shell, null) } }, 0)
         } catch (e: Exception) {
-            return reject(HelperHandoff.Reject.NoBinder)
+            return reject(callingUid, HelperHandoff.Reject.NoBinder)
         }
         // 换了新的助手:旧的随后会被新的结束,它的死亡通知因为不是当前这个而被忽略
-        _shell.value = shell
+        handoffDiagnostics.clear()
+        synchronized(deviceFilesLock) {
+            _shell.value = shell
+        }
         if (extras?.containsKey(HelperHandoff.KEY_RESTORED_AT) == true) {
             _restores.value = HelperRestoreReport(
                 extras.getLong(HelperHandoff.KEY_RESTORED_AT), extras.getInt(HelperHandoff.KEY_RESTORES), extras.getLong(HelperHandoff.KEY_GAVE_UP_AT),
@@ -108,8 +189,57 @@ class HelperHub(context: Context) {
         }
     }
 
-    private fun reject(why: HelperHandoff.Reject): Bundle {
-        Log.w(TAG, "helper handoff rejected: $why")
+    /**
+     * Attach a helper binder obtained from Shizuku's UserService.
+     * Verifies the remote identity runs as shell (2000) or root (0) and links death cleanup.
+     */
+    @Synchronized
+    fun attachShizuku(binder: IBinder): IMikaShell? {
+        val shell = IMikaShell.Stub.asInterface(binder) ?: return null
+        val ids = shellCall("identity", null) { shell.identity() }
+        if (ids == null || ids.size < 2 || (ids[0] != HelperHandoff.SHELL_UID && ids[0] != 0)) {
+            MikaLog.w(TAG, "shizuku helper identity rejected: ${ids?.contentToString()}")
+            return null
+        }
+        try {
+            binder.linkToDeath(
+                {
+                    synchronized(deviceFilesLock) {
+                        _shell.compareAndSet(shell, null)
+                    }
+                },
+                0,
+            )
+        } catch (_: Exception) {
+            return null
+        }
+        handoffDiagnostics.clear()
+        synchronized(deviceFilesLock) {
+            _shell.value = shell
+        }
+        Log.i(TAG, "shizuku helper pid ${ids[1]} uid ${ids[0]} attached")
+        return shell
+    }
+
+    /** Detach the Shizuku-backed helper and release any resources it held for Mika. */
+    fun detachShizuku(shell: IMikaShell? = null) {
+        val target = synchronized(deviceFilesLock) {
+            val current = _shell.value
+            if (shell == null || current === shell) {
+                _shell.value = null
+                current
+            } else {
+                null
+            }
+        }
+        if (target != null) {
+            detachScope.launch { runCatching { target.releaseAll() } }
+        }
+    }
+
+    private fun reject(callingUid: Int, why: HelperHandoff.Reject): Bundle {
+        handoffDiagnostics.reject(why, callingUid)
+        MikaLog.w(TAG, "helper handoff rejected: ${handoffDiagnostics.lastRejection}")
         return Bundle().apply {
             putBoolean(HelperHandoff.KEY_ACCEPTED, false)
             putString(HelperHandoff.KEY_REASON, why.name)

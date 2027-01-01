@@ -23,6 +23,26 @@ class SpeechResolverTest {
         )
     }
 
+    @Test fun autoPrefersUsableSystem() {
+        assertEquals(
+            SpeechEngineSpec.System(onDevice = false),
+            SpeechResolver.resolve(SpeechChoice.Auto, SystemCapability(true, false), emptyList(), autoPack = "sense"),
+        )
+    }
+
+    @Test fun autoUsesInstalledPackWhenSystemMissingOrSilent() {
+        assertEquals(SpeechEngineSpec.OnDevice("sense"), SpeechResolver.resolve(SpeechChoice.Auto, none, emptyList(), autoPack = "sense"))
+        val silent = SystemCapability(available = true, onDevice = true, responsive = false)
+        assertEquals(SpeechEngineSpec.OnDevice("sense"), SpeechResolver.resolve(SpeechChoice.Auto, silent, emptyList(), autoPack = "sense"))
+    }
+
+    @Test fun autoPackDoesNotAffectExplicitSystemChoice() {
+        assertEquals(
+            SpeechEngineSpec.Unavailable(SpeechEngineSpec.Why.SystemGone),
+            SpeechResolver.resolve(SpeechChoice.System, none, emptyList(), autoPack = "sense"),
+        )
+    }
+
     @Test fun systemChosenButGone() {
         assertEquals(
             SpeechEngineSpec.Unavailable(SpeechEngineSpec.Why.SystemGone),
@@ -53,6 +73,28 @@ class SpeechResolverTest {
         assertEquals(
             SpeechEngineSpec.Provider(p1, "whisper-1", TranscribeMethod.AudioTranscriptions),
             SpeechResolver.resolve(choice, none, listOf(p1)),
+        )
+    }
+
+    @Test fun providerSelectionIgnoresTtsMarks() {
+        val marked = p1.copy(ttsModels = setOf("custom"))
+        val choice = SpeechChoice.Provider(p1.id, "custom", TranscribeMethod.AudioTranscriptions)
+        assertEquals(
+            SpeechEngineSpec.Provider(marked, "custom", TranscribeMethod.AudioTranscriptions),
+            SpeechResolver.resolve(choice, none, listOf(marked)),
+        )
+    }
+
+    @Test fun unmarkedModelCanUseTranscriptionRegardlessOfItsId() {
+        val model = "fishaudio/drama-3-int4"
+        val choice = SpeechChoice.Provider(p1.id, model, TranscribeMethod.AudioTranscriptions)
+        assertEquals(
+            SpeechEngineSpec.Provider(p1, model, TranscribeMethod.AudioTranscriptions),
+            SpeechResolver.resolve(choice, none, listOf(p1)),
+        )
+        assertEquals(
+            SpeechEngineSpec.Bailian("cosyvoice-v3-flash", BailianRegion.Beijing),
+            SpeechResolver.resolve(SpeechChoice.Bailian("cosyvoice-v3-flash", BailianRegion.Beijing), none, emptyList()),
         )
     }
 

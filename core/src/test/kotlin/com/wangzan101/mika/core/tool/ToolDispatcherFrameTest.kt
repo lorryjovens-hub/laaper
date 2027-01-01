@@ -1,12 +1,13 @@
 package com.wangzan101.mika.core.tool
 
 import com.wangzan101.mika.core.model.Part
-import com.wangzan101.mika.core.uistate.ActionResult
-import com.wangzan101.mika.core.uistate.ScreenPort
-import com.wangzan101.mika.core.uistate.ScreenSnapshot
-import com.wangzan101.mika.core.uistate.UiElement
-import com.wangzan101.mika.core.vision.JvmTestImageOps
-import com.wangzan101.mika.core.vision.ModelImage
+import com.wangzan101.mika.core.screen.uistate.ActionResult
+import com.wangzan101.mika.core.screen.uistate.ScreenDiagnosis
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.UiElement
+import com.wangzan101.mika.core.screen.vision.JvmTestImageOps
+import com.wangzan101.mika.core.screen.vision.ModelImage
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -23,16 +24,21 @@ import com.wangzan101.mika.core.assembly.toolDispatcher
 private class FrameScreen(var names: List<String> = listOf("搜索")) : ScreenPort by FakeScreen() {
     var shots = 0
     var secure = false
+    var captureError: String? = null
     var empty = false
     var result: ActionResult = ActionResult.Ok(changed = true)
     val frame: ByteArray = JvmTestImageOps.encode(1224, 2700) { x, _ -> if (x < 600) 40 else 220 }
     private fun read() = ScreenSnapshot("p", if (empty) null else "com.x",
         if (empty) emptyList() else names.mapIndexed { i, n -> UiElement("@e${i + 1}", "button", n, 500, 100, listOf(0, 0, 10, 10),
             if (n.isBlank()) "com.x:id/control_$i" else null, true, false, false) },
-        1224, 2700, protected = secure, hasWindow = !empty)
+        1224, 2700, protected = secure, hasWindow = !empty, captureError = captureError)
     override suspend fun snapshot() = read()
     override suspend fun peek() = read()
-    override suspend fun screenshotPng(): ByteArray { shots++; return frame }
+    override suspend fun screenshotPng(): ByteArray? {
+        if (captureError != null) return null
+        shots++
+        return frame
+    }
     override suspend fun isProtected() = secure
     override suspend fun tapXY(x: Int, y: Int) = result
     override suspend fun back() = result
@@ -54,7 +60,7 @@ class ToolDispatcherFrameTest {
         val back = d.execute(call("view_past_screens", """{"ids":[$id]}"""))
         assertEquals(1, back.images.size)
         // 发给模型时按统一编码:JPEG,长边 1280
-        val part = d.modelImage(r.images.single(), r.imageIds.single())
+        val part = d.modelImage(r.images.single(), r.imageIds.single()) as Part.Image
         assertEquals("image/jpeg", part.mime)
         assertEquals(1280, maxOf(part.width, part.height))
         assertEquals(id.toInt(), part.screenshotId)
@@ -86,7 +92,16 @@ class ToolDispatcherFrameTest {
             val r = d.execute(call("phone_tap", """{"ref":"@e1","snapshotId":$sid}""")).content
             assertEquals("ref_expired", r.s("error"))
             assertTrue(r.s("message"), "is a screenshotId" in r.s("message") && "screen field" in r.s("message"))
+            assertEquals("screenshot_id", r.s("cause"))
         }
+    }
+
+    @Test fun retiredRefSaysWhyItExpired() = runTest {
+        val d = toolDispatcher(FrameScreen(), inlineScreen = true)
+        val sid = d.execute(call("phone_observe")).content.s("snapshotId")
+        val r = d.execute(call("phone_tap", """{"ref":"@e99","snapshotId":"$sid"}""")).content
+        assertEquals("ref_expired", r.s("error"))
+        assertEquals("ref_retired", r.s("cause"))
     }
 
     @Test fun unknownArgumentSaysWhatIsAllowed() = runTest {
@@ -130,6 +145,28 @@ class ToolDispatcherFrameTest {
         assertTrue(toolDispatcher(empty, visionEnabled = true).execute(call("phone_back")).images.isEmpty())
     }
 
+    @Test fun captureFailureKeepsElementFallbackAndRejectsBlackImages() = runTest {
+        val s = FrameScreen(listOf("搜索", "设置")).apply { captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE }
+        val d = toolDispatcher(s, visionEnabled = true, imageOps = JvmTestImageOps)
+        val observed = d.execute(call("phone_observe"))
+        assertEquals(ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE, observed.content.s("captureError"))
+        assertEquals(2, observed.content["elements"]!!.jsonArray.size)
+        assertTrue(observed.images.isEmpty())
+        assertNull(observed.content["protected"])
+        assertEquals(0, s.shots)
+
+        val screenshot = d.execute(call("phone_screenshot")).content
+        assertEquals(ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE, screenshot.s("error"))
+        assertEquals("false", screenshot.s("recoverable"))
+        assertTrue(screenshot.s("message").contains("cannot distinguish"))
+
+        val action = d.execute(call("phone_back"))
+        assertTrue(action.images.isEmpty())
+        assertEquals(ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE,
+            (action.content["screen"] as JsonObject).s("captureError"))
+        assertEquals(0, s.shots)
+    }
+
     @Test fun inlineScreenAttachesItsOwnShotOnce() = runTest {
         val s = FrameScreen()
         val d = toolDispatcher(s, visionEnabled = true, inlineScreen = true)
@@ -152,7 +189,9 @@ class ToolDispatcherFrameTest {
         val action = d.execute(call("phone_back"))
         assertTrue(action.images.isEmpty())
         assertTrue("snapshotId" in action.content["screen"]!!.jsonObject)
-        assertEquals(2, s.shots)
+        assertEquals(3, s.shots) // 新增操作前回放帧；操作后复用已有记录帧，不重复截图
+        assertTrue(action.playback?.before != null)
+        assertTrue(action.playback?.after === action.frame)
         assertEquals(1, d.execute(call("phone_screenshot")).images.size) // 模型发现歧义时仍可主动补图
     }
 
@@ -182,7 +221,7 @@ class ToolDispatcherFrameTest {
     @Test fun noOpsSendsOriginalWithSniffedType() {
         val png = byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 13, 10, 26, 10, 0, 0, 0, 13,
             'I'.code.toByte(), 'H'.code.toByte(), 'D'.code.toByte(), 'R'.code.toByte(), 0, 0, 4, 200.toByte(), 0, 0, 10, 140.toByte())
-        val p = ModelImage.part(png, null, 3)
+        val p = ModelImage.part(png, null, 3) as Part.Image
         assertEquals("image/png", p.mime)
         assertEquals(1224 to 2700, p.width to p.height)
         assertEquals(3, p.screenshotId)

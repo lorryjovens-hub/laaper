@@ -1,15 +1,16 @@
 package com.wangzan101.mika.core.eval
 
-import com.wangzan101.mika.core.record.RunEvent
+import com.wangzan101.mika.core.model.takeWhole
+import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.tool.ToolIndex
 import com.wangzan101.mika.core.tool.Verb
-import com.wangzan101.mika.core.verify.EvidenceLedger
-import com.wangzan101.mika.core.observation.InputHints
-import com.wangzan101.mika.core.observation.ObsKind
-import com.wangzan101.mika.core.observation.Observation
-import com.wangzan101.mika.core.observation.Place
-import com.wangzan101.mika.core.observation.PlaceKind
-import com.wangzan101.mika.core.record.Redactor
+import com.wangzan101.mika.core.safety.verify.EvidenceLedger
+import com.wangzan101.mika.core.screen.observation.InputHints
+import com.wangzan101.mika.core.screen.observation.ObsKind
+import com.wangzan101.mika.core.screen.observation.Observation
+import com.wangzan101.mika.core.screen.observation.Place
+import com.wangzan101.mika.core.screen.observation.PlaceKind
+import com.wangzan101.mika.core.run.record.Redactor
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -109,15 +110,20 @@ internal object RecordedEvidence {
                 })
             }
             Verb.Capture -> if (ok) r.s("body")?.let { add(ObsKind.Read, "网络响应(${r.s("url")},HTTP ${r.s("status")})\n$it", r.s("url")?.let(Place::page)) }
-            Verb.RunCommand -> r.s("output")?.let { add(ObsKind.Output, "退出码 ${r.s("exitCode")}:\n$it", Place.command("run_command「${a.s("command")?.take(200)}」"), a.s("command")) }
+            Verb.RunCommand -> r.s("output")?.let { add(ObsKind.Output, "退出码 ${r.s("exitCode")}:\n$it", Place.command("run_command「${a.s("command")?.takeWhole(200)}」"), a.s("command")) }
             Verb.RunBundledScript -> r.s("output")?.let { add(ObsKind.Output, "退出码 ${r.s("exitCode")}:\n$it", Place.command("run_bundled_script ${a.s("source") ?: a.s("skill")}/${a.s("script")}"), a["args"]?.toString()) }
             Verb.ReadFile -> if (ok && r.s("path") !in written) r.s("content")?.let { add(ObsKind.Output, it, Place.file("read_file ${r.s("path")}")) }
             Verb.WriteFile -> if (ok) {
                 r.s("path")?.let { written += it }
                 add(ObsKind.Output, "write_file 写入 ${r.s("path")}(${r.s("bytesWritten")} 字节,文件现为 ${r.s("size")} 字节)")
             }
+            Verb.EditFile -> if (ok) {
+                r.s("path")?.let { written += it }
+                add(ObsKind.Output, "edit_file 改了 ${r.s("path")}(${r.s("replacements")} 处,文件现为 ${r.s("size")} 字节)")
+            }
+            Verb.JobOutput -> if (ok) r.s("output")?.takeIf { it.isNotEmpty() }?.let { add(ObsKind.Output, it, Place.command("job_output ${a.s("jobId")}")) }
             Verb.SearchFiles -> if (ok) r.list("matches").let { m ->
-                add(ObsKind.Output, m.joinToString("\n") { "${it.s("file")}:${it.s("line")}: ${it.s("text")}" }, Place.command("search_files「${a.s("pattern")?.take(100)}」"))
+                add(ObsKind.Output, m.joinToString("\n") { "${it.s("file")}:${it.s("line")}: ${it.s("text")}" }, Place.command("search_files「${a.s("pattern")?.takeWhole(100)}」"))
             }
             Verb.ShareFile -> if (ok) add(ObsKind.Output, "share_file 已存到 ${r.s("savedAs")}")
             Verb.ListApps -> if (ok) r.list("apps").forEach { app -> app.s("package")?.let { p -> app.s("label")?.let { labels[p] = it } } }

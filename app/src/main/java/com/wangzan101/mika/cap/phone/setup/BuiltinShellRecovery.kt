@@ -14,22 +14,22 @@ import android.os.Build
 import android.os.UserManager
 import android.provider.Settings
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
-import com.wangzan101.mika.core.shell.A11yLossRecord
-import com.wangzan101.mika.core.shell.A11yObservation
-import com.wangzan101.mika.core.shell.A11yStartCheck
-import com.wangzan101.mika.core.shell.AccessibilityList
-import com.wangzan101.mika.core.shell.AccessibilityRepair
-import com.wangzan101.mika.core.shell.BootRestore
-import com.wangzan101.mika.core.shell.BuiltinShellControl
-import com.wangzan101.mika.core.shell.BuiltinShellStatus
-import com.wangzan101.mika.core.shell.PermissionCommands
-import com.wangzan101.mika.core.shell.PermissionResult
-import com.wangzan101.mika.core.shell.RecoveryCapability
-import com.wangzan101.mika.core.shell.RecoveryInputs
-import com.wangzan101.mika.core.shell.RecoveryPermissions
-import com.wangzan101.mika.core.shell.RecoveryPolicy
-import com.wangzan101.mika.core.shell.RestoreOutcome
-import com.wangzan101.mika.core.shell.ShellCommandRunner
+import com.wangzan101.mika.core.device.shell.A11yLossRecord
+import com.wangzan101.mika.core.device.shell.A11yObservation
+import com.wangzan101.mika.core.device.shell.A11yStartCheck
+import com.wangzan101.mika.core.device.shell.AccessibilityList
+import com.wangzan101.mika.core.device.shell.AccessibilityRepair
+import com.wangzan101.mika.core.device.shell.BootRestore
+import com.wangzan101.mika.core.device.shell.BuiltinShellControl
+import com.wangzan101.mika.core.device.shell.BuiltinShellStatus
+import com.wangzan101.mika.core.device.shell.PermissionCommands
+import com.wangzan101.mika.core.device.shell.PermissionResult
+import com.wangzan101.mika.core.device.shell.RecoveryCapability
+import com.wangzan101.mika.core.device.shell.RecoveryInputs
+import com.wangzan101.mika.core.device.shell.RecoveryPermissions
+import com.wangzan101.mika.core.device.shell.RecoveryPolicy
+import com.wangzan101.mika.core.device.shell.RestoreOutcome
+import com.wangzan101.mika.core.device.shell.ShellCommandRunner
 import com.wangzan101.mika.settings.RecoverySettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +73,7 @@ class BuiltinShellRecovery(
         restart = { gap -> if (canWriteSecure()) restartDirectly(gap) else permissions.restartAccessibility(gap) },
         consent = { settings.consent.value },
         direct = ::canWriteSecure,
+        userOff = settings.accessibilityUserOff,
     )
 
     private fun canWriteSecure() =
@@ -173,21 +174,11 @@ class BuiltinShellRecovery(
             .stateIn(scope, SharingStarted.Eagerly, A11yObservation(enabled(), ScreenAccessibility.instance.value != null))
     }
 
-    /** 解除配对:先趁连接还在收回授权,再删配对。 */
-    suspend fun unpair() {
-        val a11yApplied = settings.consent.value.isApplied(RecoveryCapability.Accessibility)
-        val result = permissions.revokeAll()
-        // 连接已经不在时,无障碍服务至少能自己关掉;电池白名单和修改系统设置的授权只能靠连接收回
-        if (result != PermissionResult.Done && a11yApplied) {
-            runCatching { ScreenAccessibility.instance.value?.disableSelf() }
-        }
-        control.unpair()
-    }
-
     /** 开机后按已生效的「重启后自动恢复」重新打开无线调试并重起助手;不需要动手时返回 null。 */
     suspend fun restoreAfterBoot(): RestoreOutcome? {
-        // 没配对过(助手是电脑经 USB 起的):Mika 自己起不来助手,不去动无线调试
-        if (!control.paired) return null
+        // 没配对过(助手是电脑经 USB 起的):Mika 自己起不来助手,不去动无线调试;
+        // 用 root 启动或 Shizuku 已就绪时,也不去动无线调试
+        if (!control.paired || control.rootStart || control.shizukuStart) return null
         val holds = app.checkSelfPermission(PermissionCommands.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
         when (BootRestore.gate(Build.VERSION.SDK_INT, settings.consent.value, holds)) {
             BootRestore.Gate.Skip -> return null

@@ -1,14 +1,14 @@
 package com.wangzan101.mika.core.agent
 
-import com.wangzan101.mika.core.knowledge.KnowledgeEntry
-import com.wangzan101.mika.core.knowledge.KnowledgeStore
-import com.wangzan101.mika.core.knowledge.Link
-import com.wangzan101.mika.core.knowledge.Surface
-import com.wangzan101.mika.core.knowledge.UNAVAILABLE_TOOLS_NOTE
+import com.wangzan101.mika.core.learn.knowledge.KnowledgeEntry
+import com.wangzan101.mika.core.learn.knowledge.KnowledgeStore
+import com.wangzan101.mika.core.learn.knowledge.Link
+import com.wangzan101.mika.core.learn.knowledge.Surface
+import com.wangzan101.mika.core.learn.knowledge.UNAVAILABLE_TOOLS_NOTE
 import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.Part
-import com.wangzan101.mika.core.uistate.ScreenPort
-import com.wangzan101.mika.core.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.tool.FakeScreen
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -83,7 +83,8 @@ class AgentLoopKnowledgeTest {
     @Test fun knowledgeSurvivesCompression() {
         val store = KnowledgeStore(listOf(e("alpha", "p.a")))
         val model = FakeModel(reply(call("phone_observe")), *(1..15).map { reply(call("wait", """{"seconds":${it / 10.0}}""")) }.toTypedArray(), finish, contextTokens = 100)
-        kotlinx.coroutines.runBlocking { AgentLoop(model, toolDispatcher(PkgScreen(listOf("p.a"))), "B", knowledge = store).run("随便") }
+        // 虚拟时间:15 次 wait 不真等
+        runTest { AgentLoop(model, toolDispatcher(PkgScreen(listOf("p.a"))), "B", knowledge = store).run("随便") }
         val last = model.requests.last()
         assertEquals(1, last.refs().size)
         assertTrue(last.any { m -> m.plainText().startsWith(ContextCompressor.HEADER) })

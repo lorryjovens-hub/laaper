@@ -10,6 +10,7 @@ import com.wangzan101.mika.core.cap.web.ScriptAbort
 import com.wangzan101.mika.core.cap.web.ScriptBridge
 import com.wangzan101.mika.core.cap.web.ScriptCall
 import com.wangzan101.mika.core.cap.web.ScriptRun
+import com.wangzan101.mika.core.model.takeWhole
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -58,6 +59,7 @@ class PageScriptRunner(
         val busy = Mutex()
         val context = AtomicInteger(-1)
         val gone = AtomicBoolean(false)
+        val stopNavigation = AtomicBoolean(false)
         val mainFrame = AtomicReference<String?>(null)
         val reader = AtomicInteger(-1)
 
@@ -77,7 +79,7 @@ class PageScriptRunner(
                     "Page.frameRequestedNavigation" -> {
                         val frame = mainFrame.get() ?: return@collect
                         if (context.get() >= 0 && !outcome.isCompleted && PageScriptProtocol.navigationOutsideAction(p, frame, busy.isLocked)) {
-                            launch { runCatching { session.send("Page.stopLoading", JsonObject(emptyMap()), sessionId, STEP_TIMEOUT_MS) } }
+                            stopNavigation.set(true) // 在收尾里发:另起的协程会被收尾的 cancelChildren 取消,可能根本没发出去
                             outcome.complete(ScriptRun.Failed(BLOCKED_NAVIGATION, "the page tried to navigate to ${p.str("url").orEmpty()} while no mika action was running; it was stopped. Use mika.navigate or mika.tap to move between pages"))
                         }
                     }
@@ -176,6 +178,7 @@ class PageScriptRunner(
             result
         } finally {
             withContext(NonCancellable) {
+                if (stopNavigation.get()) runCatching { session.send("Page.stopLoading", JsonObject(emptyMap()), sessionId, STEP_TIMEOUT_MS) }
                 if (context.get() >= 0 && !gone.get()) {
                     val ended = try {
                         session.send("Runtime.evaluate", buildJsonObject { put("expression", PageScriptProtocol.END); put("contextId", context.get()) }, sessionId, STEP_TIMEOUT_MS)
@@ -245,7 +248,7 @@ class PageScriptRunner(
 
     private fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.contentOrNull
     private fun JsonObject.int(k: String) = (this[k] as? JsonPrimitive)?.intOrNull
-    private fun JsonObject.requestUrl() = ((this["request"] as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull?.take(200).orEmpty()
+    private fun JsonObject.requestUrl() = ((this["request"] as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull?.takeWhole(200).orEmpty()
 
     private companion object {
         const val STEP_TIMEOUT_MS = 3_000L

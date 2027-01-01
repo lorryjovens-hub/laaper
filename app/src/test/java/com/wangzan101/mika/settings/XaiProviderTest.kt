@@ -4,8 +4,8 @@ import com.wangzan101.mika.core.model.Capabilities
 import com.wangzan101.mika.core.model.ListedModel
 import com.wangzan101.mika.core.model.ModelListResult
 import com.wangzan101.mika.core.model.ModelRole
-import com.wangzan101.mika.core.oauth.AccountSession
-import com.wangzan101.mika.core.oauth.XaiAuth
+import com.wangzan101.mika.core.model.oauth.AccountSession
+import com.wangzan101.mika.core.model.oauth.XaiAuth
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,7 +29,8 @@ class XaiProviderTest {
 
     @Test fun xaiSessionIsEncryptedAndListingUsesTheAccessToken() = runTest {
         val calls = mutableListOf<Triple<ProviderConfig.Kind, String, String?>>()
-        val s = store { kind, url, token, _ ->
+        val s = store { kind, url, token, headers ->
+            assertFalse(headers.containsKey("X-Private"))
             calls += Triple(kind, url, token)
             ModelListResult.Ok(listOf(ListedModel("grok-4")))
         }
@@ -47,6 +48,7 @@ class XaiProviderTest {
         tmp.root.walk().filter(File::isFile).forEach { f ->
             assertFalse(f.name, f.readText().contains("SECRET"))
         }
+        s.setProviderHeaders(p.id, listOf(ProviderHttpHeader("X-Private", "{{apiKey}}")))
         s.listModels(p)
         assertEquals(Triple(ProviderConfig.Kind.Xai, XaiAuth.API_BASE, "xai-access-SECRET"), calls.single())
         assertTrue(s.use(ModelRole.Main, p.id, "grok-4", caps))

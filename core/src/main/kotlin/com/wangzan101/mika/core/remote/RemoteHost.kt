@@ -23,6 +23,10 @@ class RemoteHost(
     private val onError: (Throwable) -> Unit = {},
     loopbackToken: () -> String? = { null },
     device: DeviceAccess? = null,
+    history: RemoteHistory? = null,
+    records: RunExportSource? = null,
+    /** 并列的 MCP 入口(core/mcp 的 McpEndpoint);为 null 时只有任务 API。传了 [endpoints] 时它也要带上同一个。 */
+    protocol: ProtocolEndpoint? = null,
     /**
      * 硬件设备令牌解析器（Laaper 新增）：给定 Bearer 令牌，返回设备 id 或 null。
      *
@@ -31,10 +35,11 @@ class RemoteHost(
      * 默认恒 null，上游行为不变。
      */
     private val deviceTokenResolver: (String?) -> String? = { null },
-    private val endpoints: RemoteEndpoints = RemoteEndpoints(tasks, serverVersion, clock, device),
+    private val endpoints: RemoteEndpoints = RemoteEndpoints(tasks, serverVersion, clock, device, history, records, protocol = protocol),
+    /** 发给每个 AI 的令牌([TokenClients.grantFor]);为 null 时只认 [token] 和 [loopbackToken]。 */
+    grants: ((String) -> String?)? = null,
 ) {
-    private val access = RemoteAccess(
-        token, clock, loopbackToken = loopbackToken,
+    private val access = RemoteAccess(token, clock, loopbackToken = loopbackToken, protocol = protocol, grants = grants,
         // 设备令牌也算“能进”，但进来后走的是降权通道（见 handle）
         acceptsExtraToken = { deviceTokenResolver(it) != null },
     )

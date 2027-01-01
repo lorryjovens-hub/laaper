@@ -1,5 +1,7 @@
 package com.wangzan101.mika.core.selfcheck
 
+import com.wangzan101.mika.core.run.record.Redactor
+
 /**
  * 兼容性自检的一项。列的顺序就是跑的顺序;[needs] 里有一项没过(失败或被跳过)这一项就跳过,并写明是缺了哪一项。
  * [key] 是报告里的英文名,[timeoutMs] 是这一项最多跑多久(整次自检另有总时限,见 [SelfCheckRunner.TOTAL_BUDGET_MS])。
@@ -47,6 +49,17 @@ enum class SelfCheck(val key: String, val timeoutMs: Long) {
             MAIN_SCREEN -> listOf(VIRTUAL_DISPLAY)
             APP_COPIES -> listOf(HELPER)
         }
+
+    /**
+     * 只排先后、不要求通过的项:等这些项跑完(不管结果)再开始。几项可以并行跑,但共用同一块虚拟屏的
+     * 动作和观察不能同时来;要不要跳过仍只看 [needs]。
+     */
+    val after: List<SelfCheck>
+        get() = when (this) {
+            STAYS_ALIVE -> listOf(ACTIONS)
+            MAIN_SCREEN -> listOf(APP_LAUNCH, STAYS_ALIVE)
+            else -> emptyList()
+        }
 }
 
 enum class CheckStatus {
@@ -81,6 +94,8 @@ enum class Advice {
     SetUpPhoneControl,
     /** 建不了虚拟屏。 */
     DisplayFailed,
+    /** 助手以 root(uid 0)身份运行:安卓不让 root 建虚拟屏,要以 shell 身份起助手。 */
+    RootHelper,
     /** 安卓 14 以下虚拟屏没有自己的焦点,后台操作时主屏的输入焦点可能短暂丢失。 */
     FocusShared,
     /** 页面没开到 Mika 的屏上。 */
@@ -95,6 +110,8 @@ enum class Advice {
     BlankFrames,
     /** 点按、打字、滚动或返回没生效。 */
     ActionFailed,
+    /** 返回等按键被系统拒绝:内置助手缺注入按键的权限(开发者选项里的调试安全开关关着,#1107)。界面附上按厂商的改法。 */
+    KeyInjectDenied,
     /** 虚拟屏的画面过一会儿就不动了。 */
     FramesStopped,
     /** 主屏最上面的任务变了。 */
@@ -132,6 +149,25 @@ data class CheckOutcome(val status: CheckStatus, val detail: String, val advice:
     }
 }
 
+/**
+ * 命令失败时附带的输出:光有退出码看不出原因。只用于自检自己跑的固定命令的输出;
+ * 异常的 message 仍不进报告(可能带个人数据),只记类名。
+ * 先按运行记录的规则打码(API Key、Bearer 等),空白压成一行,只留末尾至多 [MAX_TAIL] 个字符(报错一般在最后)。
+ */
+object SelfCheckDiagnostics {
+    const val MAX_TAIL = 200
+    private val SPACES = Regex("\\s+")
+
+    fun tail(text: String?, max: Int = MAX_TAIL): String? {
+        val line = text?.let(Redactor::text)?.replace(SPACES, " ")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (line.length <= max) return line
+        var start = line.length - max
+        // 起点落在一对代理中间时往后让一格,不留半个字符
+        if (line[start].isLowSurrogate() && line[start - 1].isHighSurrogate()) start++
+        return "…" + line.substring(start)
+    }
+}
+
 /** 一项此刻的状态:还没跑、在跑、或者结论;[blockedBy] 是因为它没过才跳过的那一项。 */
 data class CheckResult(
     val check: SelfCheck,
@@ -161,9 +197,11 @@ data class DeviceFacts(
     val appBuild: String,
     val developerOptionsPage: Boolean? = null,
     val phoneControlUnavailable: Boolean = false,
+    /** 系统皮肤与版本([com.wangzan101.mika.core.device.DeviceProfile.rom]);没给不写。 */
+    val rom: String? = null,
 ) {
     /** 机型:型号里已带厂商名时只写型号。 */
-    val modelName: String get() = if (model.startsWith(manufacturer, ignoreCase = true)) model.trim() else "$manufacturer $model".trim()
+    val modelName: String get() = com.wangzan101.mika.core.device.DeviceIdentity.modelName(manufacturer, model)
 
     val arm64: Boolean get() = ARM64 in abis
 

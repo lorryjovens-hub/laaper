@@ -55,6 +55,17 @@ class PageDigestTest {
         assertEquals(r.text.length, q.chars)
     }
 
+    /** 折叠块的标签(60 个单元)和预览(120 个单元)按单元截短:切点落在 emoji 中间时退一格,不以半个代理结尾。 */
+    @Test fun collapsedLabelAndPreviewAreNotCutInsideAnEmoji() {
+        val group = """{"g":"links","label":"Recommended","lines":["Recommended","Story one","Story two","Story three","Story four","Story five"],"chars":60,"linkChars":49,"repeat":5,"links":5}"""
+        assertTrue(group in article)
+        // 标签:59 个 L 之后是 🎉(第 60 个单元是它的高代理);预览:100 + " | " + 16 个 b 之后是 🎉(第 120 个单元是高代理)
+        val longOnes = """{"g":"links","label":"${"L".repeat(59)}🎉tail","lines":["${"a".repeat(100)}","${"b".repeat(16)}🎉${"c".repeat(20)}"],"chars":60,"linkChars":49,"repeat":5,"links":5}"""
+        val (r, q) = read(article.replace(group, longOnes))
+        assertEquals(3, q.folded)
+        assertEquals("""<<collapsed links "${"L".repeat(59)}" · 5 links · ${"a".repeat(100)} | ${"b".repeat(16)}…>>""", r.text.lines()[3])
+    }
+
     /** [2] 先在收起的块里出现、正文里又链到的地址留在链接表里;只在块里的去掉。 */
     @Test fun aCollapsedLinkThatMainContentRepeatsStays() {
         val (r, _) = read(article)
@@ -140,6 +151,18 @@ class PageDigestTest {
         assertNull(DeclaredTime.read("yesterday"))
         assertNull(DeclaredTime.read("2026-13-45"))
         assertNull(DeclaredTime.read("Oct 20, 2026"))
+    }
+
+    /** 交给模型的时间不随界面语言变:波斯语下 `String.format` 的数字是 ۰۱۲…,读出来得还是 ISO-8601。 */
+    @Test fun declaredTimesKeepAsciiDigitsUnderAPersianLocale() {
+        val before = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("fa-IR"))
+            assertEquals("2026-03-04T10:20:05+01:00", DeclaredTime.read("2026-03-04T10:20:05+01:00"))
+            assertEquals("2026-03-04T10:20:05Z", DeclaredTime.read("2026-03-04T10:20:05+00:00"))
+        } finally {
+            java.util.Locale.setDefault(before)
+        }
     }
 
     @Test fun openDialogComesFirst() {

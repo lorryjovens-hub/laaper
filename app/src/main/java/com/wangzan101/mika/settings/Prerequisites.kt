@@ -1,8 +1,9 @@
 package com.wangzan101.mika.settings
 
-import com.wangzan101.mika.core.shell.BuiltinShellStatus
-import com.wangzan101.mika.core.shell.HelperRestart
-import com.wangzan101.mika.core.shell.PairingChannelHealth
+import com.wangzan101.mika.core.device.shell.BuiltinShellStatus
+import com.wangzan101.mika.core.device.shell.HelperRestart
+import com.wangzan101.mika.core.device.shell.PairingChannelHealth
+import com.wangzan101.mika.core.device.shell.ShizukuPlatformState
 
 enum class AccessibilityState {
     Off,
@@ -23,10 +24,6 @@ data class SystemStatus(
     val resultLowered: Boolean = false,
     /** 「配对」通知频道:配对码填在这里,被关掉或调成不弹出时引导页要说。 */
     val pairingChannel: PairingChannelHealth = PairingChannelHealth.Ready,
-    /** 三个任务通知频道现在的重要程度;为空表示频道还没建。通知页据此显示。 */
-    val attentionImportance: Int? = null,
-    val resultImportance: Int? = null,
-    val progressImportance: Int? = null,
     /** 系统「开发者选项」开着。 */
     val developerOptions: Boolean = false,
     /** 系统「无线调试」开着。 */
@@ -37,25 +34,30 @@ data class SystemStatus(
     val developerSettingsMissing: Boolean = false,
     /** 系统「USB 调试」开着:开着时 Wi-Fi 断开助手也不停。 */
     val usbDebugging: Boolean = true,
+    /** 用户打开了「用 root 启动手机助手」且此刻能用:看门狗经 su 起助手(不靠 Wi-Fi 和无线调试)。 */
+    val rootStart: Boolean = false,
     /** 系统可能拦着不让打开无障碍(安卓 13 起,没从应用商店装的 App 要先允许受限制的设置)。 */
     val restrictedSettings: Boolean = false,
     /** 助手停了以后靠什么再起来:只用 USB 启动命令起过时,各处都不往无线调试引,说清要再运行命令。 */
     val helperRestart: HelperRestart = HelperRestart.None,
     /** 开机后用户还没解锁过一次([android.os.UserManager.isUserUnlocked] 为假):无障碍服务这时本来就绑不上。 */
     val userLocked: Boolean = false,
+    /** Shizuku 的安装、运行和授权状态。 */
+    val shizuku: ShizukuPlatformState = ShizukuPlatformState.Unavailable,
+    /** 无线调试是否已配对;为空表示沿用 [builtinShell]。 */
+    val wirelessPaired: Boolean? = null,
+    /** 此刻是否优先经 Shizuku 启动助手。 */
+    val shizukuStart: Boolean = false,
 )
 
-fun SystemStatus.notificationOverview() = NotificationOverview.of(
-    notificationsAllowed, attentionImportance, resultImportance, progressImportance,
-)
 
 sealed interface Problem {
     /** 安卓 12 以下未启用 Mika 的手机操作能力。 */
     data object SystemTooOld : Problem
     /** 内置助手没在运行(没设置、无线调试关着、正在连、出错)。 */
     data class PhoneHelper(val status: BuiltinShellStatus) : Problem
-    /** [userLocked] 为真时没在运行是因为开机后还没解锁过,解锁后会自己恢复,不该让用户去关掉再打开。 */
-    data class Accessibility(val state: AccessibilityState, val userLocked: Boolean = false) : Problem
+    /** [userLocked] 为真时没在运行是因为开机后还没解锁过;[restrictedSettings] 为真时系统可能阻止绑定。 */
+    data class Accessibility(val state: AccessibilityState, val userLocked: Boolean = false, val restrictedSettings: Boolean = false) : Problem
     data object NoModel : Problem
     /** 不挡任务,只是看不到进度和「需要你」提醒。 */
     data object NotificationsOff : Problem
@@ -79,6 +81,11 @@ object Prerequisites {
         val canStartTask: Boolean get() = blockers.isEmpty()
         /** 能操作手机 App。 */
         val phoneReady: Boolean get() = problems.none(::phoneOnly)
+        /**
+         * 设置首页顶上提示的那一个:只挑要先处理才能用的问题。通知、焦点这类不挡任务的提醒是偏好,
+         * 在各自那一行和页面里说,不占顶上。
+         */
+        val headline: Problem? get() = problems.firstOrNull { !isWarning(it) }
     }
 
     private fun phoneOnly(p: Problem) = p is Problem.SystemTooOld || p is Problem.PhoneHelper || p is Problem.Accessibility
@@ -91,7 +98,7 @@ object Prerequisites {
                 add(Problem.PhoneHelper(status.builtinShell))
             }
             if (status.sdkInt >= MIN_SDK && status.accessibility != AccessibilityState.On) {
-                add(Problem.Accessibility(status.accessibility, status.userLocked))
+                add(Problem.Accessibility(status.accessibility, status.userLocked, status.restrictedSettings))
             }
             if (!hasMainModel) add(Problem.NoModel)
             if (!status.notificationsAllowed) add(Problem.NotificationsOff)

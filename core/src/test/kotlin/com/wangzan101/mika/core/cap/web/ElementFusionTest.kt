@@ -1,6 +1,6 @@
 package com.wangzan101.mika.core.cap.web
 
-import com.wangzan101.mika.core.uistate.UiElement
+import com.wangzan101.mika.core.screen.uistate.UiElement
 import com.wangzan101.mika.core.cap.web.ElementFusion.AxNode
 import com.wangzan101.mika.core.cap.web.ElementFusion.Box
 import com.wangzan101.mika.core.cap.web.ElementFusion.Frame
@@ -12,7 +12,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
-import com.wangzan101.mika.core.uistate.WebInfo
+import com.wangzan101.mika.core.screen.uistate.WebInfo
 
 class ElementFusionTest {
     private val info = WebInfo("https://example.com/", "示例", "t1", 200)
@@ -71,6 +71,15 @@ class ElementFusionTest {
         assertEquals(p[0].centerX, close.centerX); assertEquals(p[0].bounds, close.bounds)
         assertEquals(Origin.BOTH, r.origins["@e1"])
         assertEquals(mapOf("@e1" to 11, "@e2" to 12, "@e3" to 13), r.backendIds)
+    }
+
+    /** 名字按单元截到 80:切点落在 emoji 中间时退一格,不以半个高代理结尾;不在中间的照旧。 */
+    @Test fun aNameIsNotCutInsideAnEmoji() {
+        val p = page(el("button", "", 10, 10, c = 1))
+        fun fused(name: String) = ElementFusion.fuse(input(p, listOf(11), listOf(root(), ax("1", 11, "button", name)))).elements[0].name
+        assertEquals("n".repeat(79), fused("n".repeat(79) + "🎉tail"))
+        assertEquals("n".repeat(80), fused("n".repeat(80) + "🎉tail"))
+        assertEquals("n".repeat(78) + "🎉", fused("n".repeat(78) + "🎉tail"))
     }
 
     @Test fun fieldsKeepThePageNameThatCarriesTheValue() {

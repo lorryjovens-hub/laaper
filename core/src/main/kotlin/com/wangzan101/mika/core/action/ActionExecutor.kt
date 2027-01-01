@@ -1,30 +1,38 @@
 package com.wangzan101.mika.core.action
 
+import com.wangzan101.mika.core.tool.StepTimer
+import com.wangzan101.mika.core.run.record.StepTiming
 import com.wangzan101.mika.core.tool.Risk
-import com.wangzan101.mika.core.gate.ConfirmationGate
-import com.wangzan101.mika.core.gate.Irreversible
-import com.wangzan101.mika.core.guard.DIAGNOSTIC_VERBS
-import com.wangzan101.mika.core.guard.GuardVerdict
-import com.wangzan101.mika.core.guard.OperationGuards
-import com.wangzan101.mika.core.guard.PAGE_READ_VERBS
-import com.wangzan101.mika.core.guard.GuardScope
-import com.wangzan101.mika.core.guard.elementsHash
-import com.wangzan101.mika.core.guard.resultFingerprint
+import com.wangzan101.mika.core.safety.gate.ConfirmationGate
+import com.wangzan101.mika.core.safety.gate.Irreversible
+import com.wangzan101.mika.core.safety.gate.TargetAppRestoreFailed
+import com.wangzan101.mika.core.safety.guard.GuardVerdict
+import com.wangzan101.mika.core.safety.guard.OperationGuards
+import com.wangzan101.mika.core.safety.guard.PAGE_READ_VERBS
+import com.wangzan101.mika.core.safety.guard.GuardCode
+import com.wangzan101.mika.core.safety.guard.GuardScope
+import com.wangzan101.mika.core.safety.guard.elementsHash
+import com.wangzan101.mika.core.safety.guard.resultFingerprint
 import com.wangzan101.mika.core.model.Part
-import com.wangzan101.mika.core.record.Redactor
-import com.wangzan101.mika.core.record.RunEvent
-import com.wangzan101.mika.core.replay.Anchors
-import com.wangzan101.mika.core.replay.effectiveWrite
-import com.wangzan101.mika.core.uistate.Described
-import com.wangzan101.mika.core.uistate.ScreenSnapshot
-import com.wangzan101.mika.core.uistate.interfaces
+import com.wangzan101.mika.core.run.record.Redactor
+import com.wangzan101.mika.core.run.record.RunEvent
+import com.wangzan101.mika.core.learn.replay.Anchors
+import com.wangzan101.mika.core.learn.replay.effectiveWrite
+import com.wangzan101.mika.core.screen.uistate.Described
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.interfaces
 import com.wangzan101.mika.core.tool.ActionPass
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.tool.ToolExecution
 import com.wangzan101.mika.core.tool.Verb
 import com.wangzan101.mika.core.tool.parseArgs
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
@@ -34,7 +42,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import com.wangzan101.mika.core.tool.SubActions
-import com.wangzan101.mika.core.guard.OffScreenGuard
+import com.wangzan101.mika.core.safety.guard.OffScreenGuard
 import com.wangzan101.mika.core.run.RunProvenance
 import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
 import com.wangzan101.mika.core.run.waitOrSteer
@@ -60,6 +68,7 @@ class ActionExecutor(
     autonomous: Boolean = false,
     /** 同一网站、App 里连着做对外动作(发送、提交)时两次之间的间隔(见 [OutwardPacing]);默认不等。 */
     private val pacing: OutwardPacing = OutwardPacing.Off,
+    private val onScreenAction: ((Verb?, JsonObject, ToolExecution) -> Unit)? = null,
 ) {
     private val decision = ConfirmDecision(tools, confirmations, approvals, recorder = recorder, provenance = provenance, selfPackage = selfPackage, autonomous = autonomous)
     private val pass = ActionPass()
@@ -75,6 +84,20 @@ class ActionExecutor(
 
     /** [reads]:页面脚本一次调用里的读单独计数的范围(来源要求隔离时);那里的动作仍按任务计。 */
     private suspend fun run(call: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?): ActionOutcome {
+        val control = tools.manualControl ?: return runAutomatic(call, origin, followUp, reads)
+        return try { control.plan(tools) { runAutomatic(call, origin, followUp, reads) } }
+        catch (e: com.wangzan101.mika.core.run.ManualControl.Interrupted) {
+            val content = buildJsonObject {
+                put("ok", false); put("error", com.wangzan101.mika.core.run.ManualControl.CHANGED)
+                put("message", e.message); put("executed", false)
+            }
+            if (origin.policy.recordsRefusal) followUp.refused(content)
+            recorder.result(origin.step, call.name, tools.verb(call.name), content, content, null, null, 0, origin.policy.source, call.id)
+            ActionOutcome.Refused(com.wangzan101.mika.core.run.ManualControl.CHANGED, content, emptyList())
+        }
+    }
+
+    private suspend fun runAutomatic(call: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?): ActionOutcome {
         val args = parseArgs(call.argsJson)
         // 不动屏幕的工具(沙箱一类):不进屏幕守卫,由各自的守卫另管
         val offScreen = tools.offScreen(call.name)
@@ -87,7 +110,7 @@ class ActionExecutor(
         tools.aim(call.name, args)
         try {
             return aimed(call, origin, followUp, reads, args, offScreen, verb)
-        } catch (e: com.wangzan101.mika.core.access.AppAccessDenied) {
+        } catch (e: com.wangzan101.mika.core.device.access.AppAccessDenied) {
             val content = buildJsonObject {
                 put("ok", false); put("error", e.code); put("message", e.message); put("retryable", false)
                 e.packageName?.let { put("package", it) }
@@ -116,22 +139,45 @@ class ActionExecutor(
             null -> Unit
         }
         val policy = origin.policy
-        val readScope = reads?.takeIf { verb in PAGE_READ_VERBS }
-        val before = when {
-            offScreen -> emptyList()
-            readScope != null -> guards.beforeAction(call.name, args, verb in DIAGNOSTIC_VERBS, readScope)
-            else -> guards.beforeAction(call.name, args, verb in DIAGNOSTIC_VERBS)
-        }
+        // 执行前没有守卫结论(同一动作重复本身不算停滞,见 OperationGuards):守卫已叫停才不做
+        val before = emptyList<GuardVerdict>()
         if (guards.stop != null) return refuse("guard_stopped", origin, before)
-        if (policy.stopOnGuardWarning && before.isNotEmpty()) return refuse("guard_warning", origin, before)
         val writing = tools.writesScreen(call.name)
-        if (writing && !policy.gatedByCaller) gate()
+        if (writing && !policy.gatedByCaller) try {
+            gate()
+        } catch (_: com.wangzan101.mika.core.safety.gate.ScreenRecoveryRequired) {
+            // 等关卡时锁过屏:这一步按的是锁屏前的屏幕,不做;让模型重读现在的屏幕再决定
+            val notice = ToolExecution(buildJsonObject {
+                put("ok", false); put("error", "screen_changed_during_lock"); put("executed", false)
+                put("message", "The phone locked and was unlocked while the task was running. This pending action was not executed. Read the current screen and verify whether the previous action already completed before taking another action.")
+            })
+            return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads, preset = notice))
+        } catch (e: TargetAppRestoreFailed) {
+            val failure = ToolExecution(buildJsonObject {
+                put("ok", false); put("error", TargetAppRestoreFailed.CODE); put("message", e.message)
+                put("package", e.packageName); put("executed", false); put("recoverable", true); put("counts_as_failure", false)
+            })
+            return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads, preset = failure))
+        }
         // 没有可用的同意就不执行,也不计入失败熔断
-        val d = decision.judge(call.name, args, origin)
+        var d = decision.judge(call.name, args, origin)
+        // 不在屏上、工具声明要问的一步(拨号、重置清空):调用方问得到人就当场问,同意了按这次同意再判一次;
+        // 问不到人(这次运行不能问、调用方不是模型单步)就不做,照被拦下记
+        val declared = if (d is Decision.Required || d is Decision.Denied) tools.approvalRisk(call.name, args) else null
+        // 屏幕上识别出的安装按钮由判定返回，不能复用打开商店的同意。
+        val ask = (d as? Decision.Required)?.ask ?: declared?.ask
+        if (ask != null) {
+            val hit = Irreversible(ask.action, ask.content)
+            val answer = (if (d is Decision.Required) followUp.approve(ask, declared?.taskWide == true) else null)
+                ?: return declined(call, args, origin, before, hit, ToolExecution(Refusals.unavailable()), followUp, "approval_unavailable")
+            if (answer.content["ok"] != JsonPrimitive(true)) return declined(call, args, origin, before, hit, answer, followUp,
+                if (answer.content["error"] == JsonPrimitive("approval_unavailable")) "approval_unavailable" else "confirmation_declined")
+            d = decision.judge(call.name, args, origin)
+        }
         when (d) {
             is Decision.Required -> return blocked(call, args, origin, before, d.hit, null, followUp)
             is Decision.Mismatch -> return blocked(call, args, origin, before, d.hit, d.reason, followUp)
-            Decision.Denied -> return refuse("approval_unavailable", origin, before)
+            is Decision.Denied -> return approvalUnavailable(call, args, origin, before, d.hit, followUp)
             Decision.Unresolved -> return refuse("target_unresolved", origin, before)
             Decision.OwnApp -> return ownApp(call, args, origin, before, followUp)
             else -> Unit
@@ -150,10 +196,7 @@ class ActionExecutor(
         dwelt.stop?.let { stop ->
             return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads, preset = stop, pacedMs = paced + dwelt.waitMs))
         }
-        if (writing) {
-            guards.noteAction()
-            decision.noteWrite(call.name)
-        }
+        if (writing) guards.noteAction()
         val step = Step(call, args, origin, before, writing, offScreen, verb, (d as? Decision.Traced)?.detail, followUp, reads, note = note,
             pacedMs = paced + dwelt.waitMs, idleScrolls = dwelt.idleScrolls, outward = site != null)
         // 动作一旦开始就做完并记下:脚本超时、任务取消都不能把它掐在半中间、漏掉记录
@@ -161,7 +204,13 @@ class ActionExecutor(
         site?.let(tools::outwardStart)
         var done = false
         try {
-            val outcome = if (policy.actionCapMs == null) ran(step) else withContext(NonCancellable) { ran(step) }
+            val outcome = if (!policy.finishOnceStarted) ran(step) else {
+                // 先在可取消区取得执行权，再保护脚本动作与记录；不能在 NonCancellable 内等人工交回。
+                suspend fun finishAction() = withContext(NonCancellable) { ran(step) }
+                tools.withScreenControl(call.name, successful = {
+                    it is ActionOutcome.Ran && it.exec.content["ok"] != JsonPrimitive(false)
+                }) { finishAction() }
+            }
             if (screenPaced && outcome is ActionOutcome.Ran) tools.afterWrite(call.name, outcome.exec.content)
             if (site != null && outcome is ActionOutcome.Ran && outcome.exec.content["ok"] != JsonPrimitive(false)) {
                 done = true
@@ -190,7 +239,6 @@ class ActionExecutor(
 
     private suspend fun ran(s: Step): ActionOutcome {
         val call = s.call
-        val policy = s.origin.policy
         val n = s.origin.step
         // 页面脚本里的每个动作经这里回来,同样走完整个入口;脚本里的读只在这一次调用里计数
         val subVerdicts = mutableListOf<GuardVerdict>()
@@ -208,7 +256,9 @@ class ActionExecutor(
         // 改状态的动作:记下执行前账本的位置,之后(含这次结果自带的那一屏)有没有重新读过由回答前的核对来看
         val changes = tools.declaredRisk(call.name) != Risk.Read && (s.offScreen || ClassifiedRisk.changesState(s.verb))
         val mark = tools.ledgerMark()
-        val raw = (s.preset ?: offScreen?.exhausted(call.name)?.let { ToolExecution(it) } ?: execute(s, sub))
+        // 这一步里等界面、打字、读屏、截图、认字、动作本身各花了多久(端口往里记;脚本的子步各装各的,不重复算)
+        val timer = StepTimer()
+        val raw = (s.preset ?: offScreen?.exhausted(call.name)?.let { ToolExecution(it) } ?: withContext(timer) { execute(s, sub) })
             .let { r -> s.note?.let { r.with(content = JsonObject(r.content + it)) } ?: r }
             .let { r -> if (s.pacedMs > 0) r.with(waitMs = r.waitMs + s.pacedMs) else r }
             .let { r -> if (s.idleScrolls > 0) r.with(record = JsonObject(r.record + ("idleScrolls" to JsonPrimitive(s.idleScrolls)))) else r }
@@ -217,16 +267,91 @@ class ActionExecutor(
         if (changes && s.preset == null && !failed) recorder.noteChange(mark)
         val durationMs = recorder.now() - started
         val resolved = s.followUp.resolve(raw) ?: return ActionOutcome.Cancelled(s.before)
+        return finish(s, resolved, timer, durationMs, subVerdicts)
+    }
+
+    /** 整轮都能独立读取才一起做。准入和收尾仍在循环协程里,守卫、证据和记录按调用顺序更新。 */
+    internal suspend fun parallelReads(
+        calls: List<Part.ToolCall>, origin: Origin.Model, followUp: FollowUp, onStart: () -> Unit,
+    ): List<ActionOutcome.Ran>? {
+        if (calls.size < 2 || guards.stop != null || offScreenStop != null) return null
+        val steps = calls.map { call ->
+            val args = parseArgs(call.argsJson)
+            if (!tools.parallelSafe(call.name, args)) return null
+            Step(call, args, origin, emptyList(), false, tools.offScreen(call.name), tools.verb(call.name), null, followUp, null)
+        }
+        for (s in steps) if (decision.judge(s.call.name, s.args, origin) != Decision.Clear) return null
+        val reads = steps.map { s ->
+            val call = if (s.offScreen && offScreen != null) offScreen.capTimeout(s.call, s.args) else s.call
+            tools.prepareRead(call, pass, origin.step)
+        }
+        data class ReadResult(val raw: ToolExecution?, val timer: StepTimer, val durationMs: Long, val denied: com.wangzan101.mika.core.device.access.AppAccessDenied?)
+        suspend fun runReads() = coroutineScope {
+            // 服务商可能一次给出很多调用。排队不占工具超时,也不丢结果。
+            val slots = Semaphore(4)
+            steps.mapIndexed { i, s ->
+                val exhausted = offScreen?.exhausted(s.call.name)
+                val timer = StepTimer()
+                async(timer) {
+                    slots.withPermit {
+                        val started = recorder.now()
+                        try {
+                            tools.interfaces.checkAppAccess(tools.declared(s.call.name))
+                            val raw = exhausted?.let { ToolExecution(it) } ?: timed(s) { reads[i].execute() }
+                            ReadResult(raw, timer, recorder.now() - started, null)
+                        } catch (e: com.wangzan101.mika.core.device.access.AppAccessDenied) {
+                            ReadResult(null, timer, recorder.now() - started, e)
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        onStart()
+        val results = tools.manualControl?.plan(tools) { runReads() } ?: runReads()
+        val finished = ArrayList<ActionOutcome.Ran>(results.size)
+        for (i in results.indices) {
+            val result = results[i]
+            finished += if (result.denied != null) appAccessDenied(steps[i].call, origin.step, result.denied, result.durationMs)
+            else try {
+                finish(steps[i], reads[i].finish(result.raw!!), result.timer, result.durationMs)
+            } catch (e: com.wangzan101.mika.core.device.access.AppAccessDenied) {
+                appAccessDenied(steps[i].call, origin.step, e, result.durationMs)
+            }
+        }
+        return finished
+    }
+
+    private fun appAccessDenied(
+        call: Part.ToolCall, step: Int, error: com.wangzan101.mika.core.device.access.AppAccessDenied, durationMs: Long,
+    ): ActionOutcome.Ran {
+        val content = buildJsonObject {
+            put("ok", false); put("error", error.code); put("message", error.message); put("retryable", false)
+            error.packageName?.let { put("package", it) }
+        }
+        recorder.result(step, call.name, tools.verb(call.name), content, content, null, null, durationMs, "model", call.id)
+        val execution = ToolExecution(content)
+        return ActionOutcome.Ran(execution, emptyList(), emptyList(), content, durationMs)
+    }
+
+    private suspend fun finish(
+        s: Step, resolved: ToolExecution, timer: StepTimer, durationMs: Long, subVerdicts: List<GuardVerdict> = emptyList(),
+    ): ActionOutcome.Ran {
+        val call = s.call
+        val policy = s.origin.policy
+        val n = s.origin.step
         tools.interfaces.checkAppAccess(tools.declared(call.name), after = true)
 
         val after = subVerdicts.toMutableList()
         after += if (s.offScreen) offScreen?.result(call.name, s.args, resolved.content).orEmpty() else guards.result(call.name, resolved.content)
         // 动作报回的实际效果先记(没有效果、换了地方),接着的画面就不再按指纹重复记
-        ((resolved.content["effect"] as? JsonObject)?.get("kind") as? JsonPrimitive)?.takeIf { !s.offScreen }?.let { after += guards.effect(it.content) }
+        (resolved.content["effect"] as? JsonObject)?.takeIf { !s.offScreen }?.let { effect ->
+            val kind = (effect["kind"] as? JsonPrimitive)?.content ?: return@let
+            after += guards.effect(kind, (effect["treeBlind"] as? JsonPrimitive)?.booleanOrNull == true)
+        }
         val elements = resolved.screenElements ?: resolved.content["elements"] as? JsonArray
         val beforeFrameProgress = guards.progressVersion
         elementsHash(elements)?.let { after += guards.frame("$n:${call.id}", it) }
-        if (guards.progressVersion != beforeFrameProgress) after.removeAll { it.code == "no_progress" }
+        if (guards.progressVersion != beforeFrameProgress) after.removeAll { it.code == GuardCode.NoProgress }
         if (!s.offScreen) {
             if (s.verb in PAGE_READ_VERBS) {
                 // 读到画面上次变化以来没读到过的内容(新的一屏、整页换了起点、脚本给出新结果)不算重读
@@ -234,12 +359,14 @@ class ActionExecutor(
                 val beforeReadProgress = guards.progressVersion
                 after += if (s.reads != null) guards.read(call.name, guards.firstSeen(fp, s.reads), s.reads, fp)
                 else guards.read(call.name, guards.firstSeen(fp), fingerprint = fp)
-                if (guards.progressVersion != beforeReadProgress) after.removeAll { it.code == "no_progress" }
+                if (guards.progressVersion != beforeReadProgress) after.removeAll { it.code == GuardCode.NoProgress }
             } else if (s.writing && resolved.changed != false && resolved.content["ok"] == JsonPrimitive(true)) {
                 guards.pageChanged()
             }
         }
         val (exec, content) = s.followUp.present(resolved, s.before + after)
+
+        if (!s.offScreen) onScreenAction?.invoke(s.verb, s.args, exec)
 
         // 画面:模型单步交给调用方按它的顺序存;子步界面变了才当场存;回放不存
         val picture = if (policy.frames == Frames.Caller && s.verb != Verb.ViewPastScreens && !s.offScreen) exec.image ?: exec.frame else null
@@ -248,7 +375,18 @@ class ActionExecutor(
             Frames.WhenChanged -> (exec.image ?: exec.frame)?.takeIf { exec.changed != false }?.let(recorder::saveFrame)
             Frames.None -> null
         }
-        recorder.result(n, call.name, s.verb, content, exec.record, exec.changed, shotId, durationMs, policy.source, call.id, exec.waitMs)
+        recorder.result(n, call.name, s.verb, content, exec.record, exec.changed, shotId, durationMs, policy.source, call.id, exec.waitMs,
+            timing = StepTiming(
+                settleMs = timer.settleMs, typeMs = timer.typeMs, paceMs = exec.waitMs,
+                readMs = timer.ms(StepTimer.Part.Read), shotMs = timer.ms(StepTimer.Part.Shot),
+                ocrMs = timer.ms(StepTimer.Part.Ocr), gestureMs = timer.ms(StepTimer.Part.Gesture),
+            ))
+        if (recorder.savesScreens) exec.playback?.let { capture ->
+            val beforeId = capture.before?.let(recorder::saveFrame)
+            val afterId = capture.after?.let(recorder::saveFrame)
+            recorder.event(RunEvent.TaskPlayback(recorder.now(), n, call.name, call.id, beforeId, afterId,
+                capture.mark, exec.content["ok"] == JsonPrimitive(true), policy.source))
+        }
         ActivityRecord.of(tools, call.name, s.args, exec, n, policy.source, call.id, recorder.now(), s.outward)?.let(recorder::event)
         if (policy.frames == Frames.WhenChanged && shotId != null) recorder.event(RunEvent.Media(recorder.now(), shotId, n, RunEvent.placeLabel(exec.place)))
         val seen = if (policy.routeTargets) routeTarget(call, s.verb, s.origin, exec) else null
@@ -258,9 +396,14 @@ class ActionExecutor(
 
     private suspend fun execute(s: Step, sub: SubActions?): ToolExecution {
         val call = if (s.offScreen && offScreen != null) offScreen.capTimeout(s.call, s.args) else s.call
-        val cap = s.origin.policy.actionCapMs ?: return tools.execute(call, pass, s.origin.step, sub)
-        // 动作自己有上限
-        return withTimeoutOrNull(cap) { tools.execute(call, pass, s.origin.step, sub) } ?: ToolExecution(buildJsonObject {
+        return timed(s) { tools.execute(call, pass, s.origin.step, sub) }
+    }
+
+    private suspend fun timed(s: Step, execute: suspend () -> ToolExecution): ToolExecution {
+        val cap = s.origin.policy.actionCapMs
+        // 每个单步动作都有总时限(见 [OriginPolicy.actionCapMs]);容器里的动作各自有时限,外层不再套(见 [AgentTool.boundedInside])
+        if (tools.boundedInside(s.call.name)) return execute()
+        return withTimeoutOrNull(cap) { execute() } ?: ToolExecution(buildJsonObject {
             put("ok", false); put("error", "action_timeout"); put("message", "the action did not finish within ${cap / 1000} s; read the screen before going on")
         })
     }
@@ -303,6 +446,31 @@ class ActionExecutor(
 
     private fun refuse(code: String, origin: Origin, before: List<GuardVerdict>) =
         ActionOutcome.Refused(code, Refusals.content(code, origin.policy.refusals, before, null, null), before)
+
+    private fun approvalUnavailable(
+        call: Part.ToolCall, args: JsonObject, origin: Origin, before: List<GuardVerdict>, hit: Irreversible, followUp: FollowUp,
+    ): ActionOutcome {
+        val code = "approval_unavailable"
+        val content = Refusals.content(code, origin.policy.refusals, before, hit, null)
+        if (origin.policy.recordsRefusal) {
+            followUp.refused(content)
+            recorder.result(origin.step, call.name, tools.verb(call.name), content, tools.portRecord(call.name, args), null, null, 0, origin.policy.source, call.id)
+        }
+        return ActionOutcome.Refused(code, content, before, hit)
+    }
+
+    /** 要问的一步没有同意(用户没同意,或问不到人):[answer] 就是结果,照被拦下一样记。 */
+    private fun declined(
+        call: Part.ToolCall, args: JsonObject, origin: Origin, before: List<GuardVerdict>, hit: Irreversible, answer: ToolExecution, followUp: FollowUp,
+        code: String,
+    ): ActionOutcome {
+        recorder.confirmation(hit, if (code == "confirmation_declined") "declined" else "denied")
+        if (origin.policy.recordsRefusal) {
+            followUp.refused(answer.content)
+            recorder.result(origin.step, call.name, tools.verb(call.name), answer.content, tools.portRecord(call.name, args), null, null, 0, origin.policy.source, call.id)
+        }
+        return ActionOutcome.Refused(code, answer.content, before, hit)
+    }
 
     private fun blocked(
         call: Part.ToolCall, args: JsonObject, origin: Origin, before: List<GuardVerdict>, hit: Irreversible, reason: String?, followUp: FollowUp,

@@ -5,7 +5,6 @@
     <string name="metrics_act">操作</string>
     <string name="metrics_other">其他（等待、重試）</string>
     <string name="metrics_title">執行統計</string>
-    <string name="metrics_sub">最近幾次執行的用時、來回次數和 Token</string>
     <string name="metrics_empty">還沒有執行統計。讓 Laaper 辦件事，這裡就會記下。</string>
     <string name="metrics_note">只統計這臺手機上最近 %1$d 次執行；時間從 Laaper 開始處理算起，第一次回報是第一次看到它在做什麼的時候。</string>
     <string name="metrics_copy">複製 JSON</string>
@@ -25,7 +24,8 @@
     <string name="metrics_output_tokens">輸出 Token</string>
     <string name="usage_cached">快取命中</string>
     <string name="metrics_no_usage">沒報用量</string>
-    <string name="metrics_all_calls">全部模型請求</string>
+    <string name="metrics_all_calls">全部邏輯呼叫</string>
+    <string name="metrics_all_http_calls">全部 HTTP 請求</string>
     <plurals name="metrics_all_calls_value">
         <item quantity="other">%1$d 次（含旁路呼叫和重試）</item>
     </plurals>

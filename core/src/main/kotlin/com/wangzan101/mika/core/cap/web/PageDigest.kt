@@ -1,8 +1,13 @@
 package com.wangzan101.mika.core.cap.web
 
-import com.wangzan101.mika.core.uistate.ScreenCheck
-import com.wangzan101.mika.core.uistate.ScreenDiagnosis
-import com.wangzan101.mika.core.uistate.ScreenFacts
+import com.wangzan101.mika.core.screen.words.UiText
+import com.wangzan101.mika.core.screen.words.UiWord
+import com.wangzan101.mika.core.screen.words.UiWords
+import com.wangzan101.mika.core.model.takeWhole
+import com.wangzan101.mika.core.model.wholeEnd
+import com.wangzan101.mika.core.screen.uistate.ScreenCheck
+import com.wangzan101.mika.core.screen.uistate.ScreenDiagnosis
+import com.wangzan101.mika.core.screen.uistate.ScreenFacts
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -24,6 +29,23 @@ data class PageRead(
     /** 读之前滚一遍触发懒加载、等正文稳定;核查取证时为 false,只读不动页面。 */
     val lazy: Boolean = true,
 )
+
+/** 分段读出的正文:[text] 是这一段,[nextOffset] 是下一段的起点,读完为 null。 */
+data class PageSegment(val text: String, val nextOffset: Int?) {
+    /** 这一段后面还有字。 */
+    val truncated: Boolean get() = nextOffset != null
+}
+
+/**
+ * 整页正文里这一次要的那一段:从 [PageRead.offset] 起、至多 [PageRead.maxChars] 个 UTF-16 单元。
+ * 切点落在一对代理中间时退一格,整个 emoji 留给下一段——不然这一段以半个字符结尾、下一段从另外半个开始,两段里它都是乱码,
+ * 而 nextOffset 正指在它中间,哪一段都读不到完整的它。
+ */
+fun PageRead.segment(text: String): PageSegment {
+    val start = offset.coerceIn(0, text.length)
+    val end = text.wholeEnd(start, maxChars)
+    return PageSegment(text.substring(start, end), end.takeIf { it < text.length })
+}
 
 /** 这页读出来怎么样:正文够不够、要不要先登录、被不被拒、内容是不是主要在图里。[wire] 是给模型的写法。 */
 enum class ReadVerdict(val wire: String) {
@@ -82,6 +104,8 @@ object PageDigest {
 
     /** 登录框、标题、对话框里出现这些字,且有密码框,就是要先登录。比对时去掉空白、不分大小写。 */
     private val SIGN_IN_WORDS = listOf("登录", "登入", "登陆", "signin", "login", "logon", "账号", "帐号", "密码", "password")
+    /** 其余语言里「登录」「密码」的说法(词库 [UiWords]),按整词认。 */
+    private val SIGN_IN_BEYOND = UiWords.beyond(UiWord.SIGN_IN) + UiWords.beyond(UiWord.PASSWORD)
 
     /** 页面脚本 digest 的参数(候选块门槛)。 */
     val scriptOptions: String get() = """{"minLinks":$CANDIDATE_MIN_LINKS,"linkShare":$CANDIDATE_LINK_SHARE}"""
@@ -246,8 +270,8 @@ object PageDigest {
     }
 
     private fun collapsed(g: Part.Group): String {
-        val name = g.kind + (g.label.takeIf { it.isNotBlank() }?.let { " \"${it.take(60)}\"" } ?: "")
-        val sample = g.lines.take(PREVIEW_ITEMS).joinToString(" | ").let { if (it.length > PREVIEW_CHARS) it.take(PREVIEW_CHARS) + "…" else it }
+        val name = g.kind + (g.label.takeIf { it.isNotBlank() }?.let { " \"${it.takeWhole(60)}\"" } ?: "")
+        val sample = g.lines.take(PREVIEW_ITEMS).joinToString(" | ").let { if (it.length > PREVIEW_CHARS) it.takeWhole(PREVIEW_CHARS) + "…" else it }
         val count = if (g.links > 0) "${g.links} links" else "${g.lines.size} lines"
         return "<<collapsed $name · $count · $sample>>"
     }
@@ -276,8 +300,9 @@ object PageDigest {
     }
 
     private fun signInCue(texts: List<String>): String? {
-        val text = texts.joinToString("\n").lowercase().filterNot(Char::isWhitespace)
-        return SIGN_IN_WORDS.firstOrNull { it in text }
+        val folded = texts.joinToString("\n") { UiText.fold(it) }
+        val text = folded.filterNot(Char::isWhitespace)
+        return SIGN_IN_WORDS.firstOrNull { it in text } ?: UiWords.mentioned(folded, SIGN_IN_BEYOND)
     }
 
     /**
@@ -398,7 +423,7 @@ object DeclaredTime {
         }
         if (sc.peek() == '.' || sc.peek() == ',') { sc.i++; sc.digits() }
         val time = runCatching { LocalTime.of(hour, minute, second) }.getOrNull() ?: return null
-        val local = "$date" + "T" + "%02d:%02d:%02d".format(time.hour, time.minute, time.second)
+        val local = "$date" + "T" + "%02d:%02d:%02d".format(java.util.Locale.ROOT, time.hour, time.minute, time.second)
         return local + (zone(sc) ?: "")
     }
 
@@ -420,6 +445,6 @@ object DeclaredTime {
         val m = mm.toIntOrNull() ?: return null
         if (h > 14 || m > 59) return null
         if (h == 0 && m == 0) return "Z"
-        return "%c%02d:%02d".format(c, h, m)
+        return "%c%02d:%02d".format(java.util.Locale.ROOT, c, h, m)
     }
 }

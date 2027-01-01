@@ -1,7 +1,9 @@
 package com.wangzan101.mika.takeover
 
+import com.wangzan101.mika.core.tool.HandoverActivity
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.tool.HandBackOutcome
+import com.wangzan101.mika.task.restorePipSound
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -16,8 +18,6 @@ import org.junit.Test
 class TakeoverWebTest {
     private class WebFake(val base: TakeoverControllerTest.FakePort = TakeoverControllerTest.FakePort()) : TakeoverPort by base {
         var web: Boolean? = true
-        var busy = false
-        override fun webBusy() = busy
         var counts = HandoverActivity(3, "登录 - 示例商城")
         val log get() = base.log
         val results get() = base.results
@@ -96,13 +96,17 @@ class TakeoverWebTest {
     }
 
     @Test
-    fun putAsideStillTimesOutWhenNobodyComesBack() = test {
+    fun putAsideKeepsWaitingAndDoesNotTimeOut() = test {
         takeover.onState(waiting)
         takeover.handOver()
         takeover.putAside()
         advanceTimeBy(Takeover.TAKEOVER_WAIT_TIMEOUT_MS + 1)
         runCurrent()
-        assertEquals(HandBackOutcome.timeout, port.results.single().outcome)
+        assertTrue(port.results.isEmpty())
+        assertEquals(Takeover.Stage.Waiting, takeover.stage.value)
+        assertTrue(takeover.handOver())
+        assertTrue(takeover.handBack())
+        assertEquals(HandBackOutcome.complete, port.results.single().outcome)
     }
 
     @Test
@@ -115,22 +119,22 @@ class TakeoverWebTest {
     }
 
     @Test
+    fun pipUnmuteDuringWebHandoverFallsBackToPhone() = test {
+        takeover.onState(waiting)
+        takeover.handOver()
+        var phoneCalls = 0
+        restorePipSound(takeover) { phoneCalls++ }
+        assertEquals(1, phoneCalls)
+        assertEquals(listOf("showWeb:login:1"), port.log)
+    }
+
+    @Test
     fun failedToShowStaysWaiting() = test {
         port.web = false
         takeover.onState(waiting)
         assertFalse(takeover.handOver())
         assertEquals(Takeover.Stage.Waiting, takeover.stage.value)
         assertEquals(Takeover.Problem.MoveToMainFailed, takeover.problem.value)
-    }
-
-    @Test
-    fun busyLoginScreenIsReportedAsBusyNotAsAFailedMove() = test {
-        port.web = false
-        port.busy = true
-        takeover.onState(waiting)
-        assertFalse(takeover.handOver())
-        assertEquals(Takeover.Stage.Waiting, takeover.stage.value)
-        assertEquals(Takeover.Problem.WebBusy, takeover.problem.value)
     }
 
     @Test

@@ -4,23 +4,23 @@ import com.wangzan101.mika.core.capability.Capability
 import com.wangzan101.mika.core.capability.CapabilityKey
 import com.wangzan101.mika.core.capability.CapabilityStatus
 import com.wangzan101.mika.core.capability.Paced
-import com.wangzan101.mika.core.uistate.DwellStop
-import com.wangzan101.mika.core.uistate.IdleScroll
-import com.wangzan101.mika.core.uistate.PlacePace
-import com.wangzan101.mika.core.uistate.dwellStopped
+import com.wangzan101.mika.core.screen.uistate.DwellStop
+import com.wangzan101.mika.core.screen.uistate.IdleScroll
+import com.wangzan101.mika.core.screen.uistate.PlacePace
+import com.wangzan101.mika.core.screen.uistate.dwellStopped
 import com.wangzan101.mika.core.capability.PromptEnv
-import com.wangzan101.mika.core.uistate.Surface
-import com.wangzan101.mika.core.observation.Look
+import com.wangzan101.mika.core.screen.uistate.Surface
+import com.wangzan101.mika.core.screen.observation.Look
 import com.wangzan101.mika.core.prompt.Prompts
-import com.wangzan101.mika.core.uistate.ScreenPort
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import com.wangzan101.mika.core.tool.AgentTool
 import com.wangzan101.mika.core.tool.ArgError
 import com.wangzan101.mika.core.tool.PACKAGE_NAME_RE
 import com.wangzan101.mika.core.tool.ToolContext
 import com.wangzan101.mika.core.tool.Verb
-import com.wangzan101.mika.core.uistate.EffectKind
-import com.wangzan101.mika.core.uistate.ScreenSnapshot
-import com.wangzan101.mika.core.uistate.sessions
+import com.wangzan101.mika.core.screen.uistate.EffectKind
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.sessions
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -28,17 +28,27 @@ import kotlinx.serialization.json.contentOrNull
 /**
  * 手机:手机那一套屏幕工具、打开 App 与链接。
  * [pacing] 是在 App 里一步一步操作的节奏(见 [AppPacing]):改动屏幕的动作之前补足停留,限制浏览快慢的 App 屏数有上限;
- * [appPace] 按包名给出 App 知识对浏览快慢的说法;[idle] 给了时新的一屏上的停留里轻轻滚几下(见 [IdleScroll])。
+ * [appTempo] 按包名给出这个 App 的实际节奏([AppTempo]),[appCapped] 说哪些 App 限制浏览快慢(计屏数、受上限);
+ * [idle] 给了时新的一屏上的停留里轻轻滚几下(见 [IdleScroll])。
  */
 internal class PhoneCapability(
     val screen: ScreenPort,
     /** 提速开关 deepLinks:提供打开链接的工具。 */
     val deepLinks: Boolean,
     pacing: AppPacing = AppPacing.Off,
-    appPace: (String) -> PlacePace = { PlacePace.NORMAL },
+    appTempo: (String) -> AppTempo = { AppTempo.NORMAL },
+    private val appCapped: (String) -> Boolean = { false },
     idle: IdleScroll? = null,
+    /** 盯开屏广告计时用的时钟(见 [SplashAdSkipper]);测试给虚拟时间的。 */
+    val clock: kotlin.time.TimeSource = kotlin.time.TimeSource.Monotonic,
+    /**
+     * phone_collect 只是滚动读列表时,这个 App 跳过停留([pacing])吗?默认都不跳(行为不变)。
+     * 宿主按自己的名单给:例如聊天 / 邮件这类只读列表的滚动不需要模拟人读的停留。拿不到包名一律照停;
+     * 限制浏览快慢(计屏数)的 App([appCapped])就算在名单里也一律照停;屏数照算([afterWrite] 不动)。
+     */
+    val collectSkipsDwell: (String) -> Boolean = { false },
 ) : Capability {
-    val dwell = AppDwell(pacing, appPace, idle)
+    val dwell = AppDwell(pacing, appTempo, appCapped, idle)
 
     override val id = PHONE
     private val tools = PhoneGroup.tools
@@ -65,7 +75,7 @@ internal class PhoneCapability(
         val access = screen.appAccess.current()
         return listOfNotNull(
             env.gate(Prompts.capability(PHONE)),
-            Prompts.capability(APP_ACCESS).takeIf { !access.available || access.blocked.isNotEmpty() },
+            Prompts.capability(APP_ACCESS).takeIf { access.blocked.isNotEmpty() },
         )
     }
 
@@ -88,6 +98,7 @@ internal class PhoneCapability(
     override suspend fun beforeWrite(ctx: ToolContext, verb: Verb?, outward: Boolean): Paced {
         if (!dwell.paced) return Paced.NONE
         val shown = ctx.sessions[id]?.lastSnapshot
+        if (skipsCollectDwell(ctx.collecting, verb, shown?.packageName, collectSkipsDwell, appCapped)) return Paced.NONE
         return try {
             val d = dwell.before(shown?.packageName, shown?.let(::textChars) ?: 0, gate = !outward && verb in BROWSES,
                 port = screen.takeIf { verb in IDLE_BEFORE })
@@ -109,6 +120,9 @@ internal class PhoneCapability(
 
     /** 再看一眼:此刻手机上那个 App 的界面状态。 */
     override suspend fun freshLook(ctx: ToolContext, withImage: Boolean): Look? = ctx.sessions[id]?.freshLook(withImage)
+
+    /** 打开 App 之后在后台盯晚来的开屏广告(见 [SplashAdSkipper.watch]);再打开 App 时换掉。 */
+    var splashWatch: kotlinx.coroutines.Job? = null
 
     /** 系统命令连着失败了几次;成功一次清零。 */
     var commandFailures = 0
@@ -140,3 +154,7 @@ internal class PhoneCapability(
 
 /** 本任务的手机能力。 */
 internal val ToolContext.phone: PhoneCapability get() = this[PhoneCapability.KEY]!!
+
+/** phone_collect 里的滚动、而且这个 App 在宿主名单里、又不是限制浏览快慢的 App → 不补停留;不在收集、不是滚动、拿不到包名、名单外、受屏数上限的都照停。 */
+internal fun skipsCollectDwell(collecting: Boolean, verb: Verb?, pkg: String?, skips: (String) -> Boolean, capped: (String) -> Boolean = { false }): Boolean =
+    collecting && verb == Verb.Scroll && pkg != null && skips(pkg) && !capped(pkg)

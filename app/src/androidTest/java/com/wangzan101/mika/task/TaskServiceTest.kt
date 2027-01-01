@@ -1,9 +1,14 @@
 package com.wangzan101.mika.task
 
+import com.wangzan101.mika.cap.phone.shell.AudioMuteLedger
 import org.junit.Rule
 import com.wangzan101.mika.ChineseUi
 import com.wangzan101.mika.DeviceTaskState
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.os.PowerManager
 import android.view.Display
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -11,6 +16,8 @@ import com.wangzan101.mika.cap.phone.a11y.DeviceSupport
 import com.wangzan101.mika.cap.phone.a11y.DeviceSupport.SETTINGS
 import com.wangzan101.mika.cap.phone.a11y.DeviceSupport.pollUntil
 import com.wangzan101.mika.cap.phone.a11y.DeviceSupport.sh
+import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.core.agent.FailKind
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.model.Capabilities
 import com.wangzan101.mika.core.model.ChatModel
@@ -19,7 +26,9 @@ import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.ToolSpec
-import com.wangzan101.mika.core.verify.Verifier
+import com.wangzan101.mika.core.trigger.TriggerDefinition
+import com.wangzan101.mika.core.trigger.TriggerWindowState
+import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.shell.IMikaShell
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -31,6 +40,8 @@ import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
 
 /**
  * 真机测试:用脚本模型驱动 TaskService,在虚拟屏上打开系统设置,检验常亮、静音、被挪走暂停与锁屏等待。
@@ -105,7 +116,7 @@ class TaskServiceTest {
     private fun finishAndAwait(@Suppress("UNUSED_PARAMETER") appOpened: Boolean = true) {
         model.answer("done")
         val end = pollUntil(15_000) { DeviceTaskState.state.value.takeIf { !it.running() } }
-        assertTrue("$end", end is TaskState.Succeeded && end.answer == "done" && !end.doubtful)
+        assertTrue("${end ?: "still ${DeviceTaskState.state.value}"}", end is TaskState.Succeeded && end.answer == "done" && !end.doubtful)
         // 状态先一步变成结束,恢复声音等收尾做完后 busy 才变回 false
         pollUntil(10_000) { DeviceTaskState.busy.value.takeIf { !it } }
     }
@@ -116,26 +127,9 @@ class TaskServiceTest {
     private fun mikaScreenLock(): String? =
         sh("dumpsys power").lines().map { it.trim() }.firstOrNull { "'Mika:task'" in it }
 
-    /**
-     * 产品路径上回答不另请核查(任务以 reviewFinalAnswer = false 运行):模型给的回答原样交出,结局是办成、未经核查;
-     * 主模型和轻量模型都收不到核查请求。核查本身的规则由核心的单元测试管。
-     */
+    /** 回答不另请核查:模型给的回答原样交出,结局是办成、未经核查。 */
     @Test
     fun answerHandedOverWithoutReview() {
-        val lightChecks = AtomicInteger()
-        testTasks.lightModelFactory = { _, _ ->
-            object : ChatModel {
-                override val capabilities = Capabilities(toolCalls = false, vision = false, contextTokens = 8_000, reasoning = false)
-                override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
-                    // 配了轻量模型时,判意图、起标题先问它;别的只可能是核查,数下来
-                    if (system == INTENT) return ModelReply(listOf(Part.Text("ACT")), StopReason.EndTurn, null)
-                    if (system == TITLE) return ModelReply(listOf(Part.Text("测试对话")), StopReason.EndTurn, null)
-                    if (system == Verifier.PROMPT) lightChecks.incrementAndGet()
-                    return ModelReply(listOf(Part.Text(ScriptedModel.CANNOT_VERIFY)), StopReason.EndTurn, null)
-                }
-            }
-        }
-        model.verdict = ScriptedModel.CANNOT_VERIFY
         start("测试任务")
         assertEquals(1, model.awaitCall().number)
         model.feed("phone_observe")
@@ -143,8 +137,6 @@ class TaskServiceTest {
         model.answer("电量是 9731 毫安时")
         val end = pollUntil(15_000) { DeviceTaskState.state.value.takeIf { !it.running() } }
         assertTrue("$end", end is TaskState.Succeeded && end.answer == "电量是 9731 毫安时" && !end.reviewed && end.unconfirmed.isEmpty())
-        assertEquals(0, lightChecks.get())
-        assertEquals(0, model.verifierRequests.get())
         pollUntil(10_000) { DeviceTaskState.busy.value.takeIf { !it } }
     }
 
@@ -161,6 +153,7 @@ class TaskServiceTest {
         assertTrue(third.messages.last().toString(), "no_app_open" in third.messages.last().toString())
         assertEquals(-1, testTasks.agentDisplayId.value)
         assertEquals(null, DeviceTaskState.frames.value)
+        assertEquals(null, DeviceTaskState.runs.value.single().phoneFrames.value)
         finishAndAwait(appOpened = false)
         assertEquals(-1, testTasks.agentDisplayId.value)
 
@@ -177,15 +170,18 @@ class TaskServiceTest {
         assertEquals(3, model.awaitCall().number)
         assertEquals(first, testTasks.agentDisplayId.value)
         assertNotNull(pollUntil(5_000) { DeviceTaskState.frames.value })
+        val run = DeviceTaskState.runs.value.single()
+        assertNotNull(pollUntil(5_000) { run.phoneFrames.value })
         finishAndAwait()
         assertEquals(-1, testTasks.agentDisplayId.value)
+        assertEquals(null, run.phoneFrames.value)
     }
 
     @Test
     fun openingSameAppPauses() {
         val displayId = startWithSettingsOpen()
         // 静音在旁路协程里跟着打开的 App 做,稍等
-        assertEquals("ignore", pollUntil(5_000) { shell.getAudioMode(SETTINGS)?.takeIf { it == "ignore" } } ?: shell.getAudioMode(SETTINGS))
+        assertEquals(AudioMuteLedger.MUTED_MODE, pollUntil(5_000) { shell.getAudioMode(SETTINGS)?.takeIf { it == AudioMuteLedger.MUTED_MODE } } ?: shell.getAudioMode(SETTINGS))
 
         // 模拟用户在主屏打开了同一个 App:任务被挪到主屏
         assertTrue(shell.moveTask(settingsTask, Display.DEFAULT_DISPLAY))
@@ -230,6 +226,19 @@ class TaskServiceTest {
         assertTrue("screen wake lock still held after the task: ${mikaScreenLock()}", released == true)
     }
 
+    /** 第一步之前的准备(开模型、读知识、选路线)也算在跑:模型还没开出来时屏幕锁就已拿上。 */
+    @Test
+    fun keepsScreenOnWhilePreparing() {
+        val opening = java.util.concurrent.CountDownLatch(1)
+        testTasks.modelFactory = { _, _ -> opening.await(); model }
+        start("测试任务")
+        val held = pollUntil(5_000) { mikaScreenLock() }
+        opening.countDown()
+        assertNotNull("Mika holds no screen wake lock while preparing", held)
+        assertEquals(1, model.awaitCall().number)
+        finishAndAwait()
+    }
+
     /**
      * 停止:界面当场是已停止,随后补上一段交代当作这一轮的回答(结局照旧是取消)。交代请轻量模型写,不给工具;
      * 轻量模型出错时换主模型,主模型也写不出就按记录直接拼。
@@ -243,8 +252,8 @@ class TaskServiceTest {
                 override val capabilities = Capabilities(toolCalls = false, vision = false, contextTokens = 8_000, reasoning = false)
                 override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
                     // 开局判意图的那一问答「要操作」,别的轻量调用只有写交代这一次
-                    if (system == INTENT) return ModelReply(listOf(Part.Text("ACT")), StopReason.EndTurn, null)
-                    if (system != SUMMARY) throw IllegalStateException("not for this test")
+                    if (SideCalls.isRole(system, "intent_gate")) return ModelReply(listOf(Part.Text("ACT")), StopReason.EndTurn, null)
+                    if (!SideCalls.isRole(system, "stop_summary")) throw IllegalStateException("not for this test")
                     assertTrue(tools.isEmpty())
                     asked.incrementAndGet()
                     // 交代先别写完:看得到「正在整理」
@@ -276,7 +285,7 @@ class TaskServiceTest {
             object : ChatModel {
                 override val capabilities = Capabilities(toolCalls = false, vision = false, contextTokens = 8_000, reasoning = false)
                 override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
-                    if (system == INTENT) ModelReply(listOf(Part.Text("ACT")), StopReason.EndTurn, null) else throw IllegalStateException("down")
+                    if (SideCalls.isRole(system, "intent_gate")) ModelReply(listOf(Part.Text("ACT")), StopReason.EndTurn, null) else throw IllegalStateException("down")
             }
         }
         startWithSettingsOpen()
@@ -295,7 +304,7 @@ class TaskServiceTest {
     @Test
     fun lockPausesAndUnlockResumes() {
         startWithSettingsOpen()
-        sh("input keyevent KEYCODE_SLEEP")
+        DeviceSupport.sleepScreen()
         model.feed("phone_back")
         assertEquals(TaskState.Held(TaskGate.LOCKED), awaitState { it == TaskState.Held(TaskGate.LOCKED) })
         // 由人解锁;解锁后应自动继续,不需要点继续
@@ -305,10 +314,91 @@ class TaskServiceTest {
         finishAndAwait()
     }
 
+    @Test
+    fun scheduledTaskFailsAndNotifiesWhenUnlockIsNotAllowed() {
+        val access = (context.applicationContext as MikaApp).deviceAccess
+        val wasEnabled = access.settings.config.value.enabled
+        val power = context.getSystemService(PowerManager::class.java)
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        val before = notifications.activeNotifications.map { it.key }.toSet()
+        val conversation = "test-scheduled-unlock-${System.nanoTime()}"
+        access.settings.setEnabled(false)
+        try {
+            TaskService.startTrigger(context, "测试定时任务", conversation, conversation, null)
+            assertEquals(1, model.awaitCall().number)
+            DeviceSupport.sleepScreen()
+            assertNotNull("screen did not turn off", pollUntil(5_000) { true.takeIf { !power.isInteractive } })
+
+            model.feed("phone_launch_app", """{"package":"$SETTINGS"}""")
+            val end = awaitState { it is TaskState.Failed } as TaskState.Failed
+            val expected = context.getString(com.wangzan101.mika.R.string.device_local_unlock_failed) + " [disabled]"
+            assertEquals(expected, end.reason)
+            assertEquals(FailKind.Environment, end.kind)
+
+            val posted = pollUntil(5_000) {
+                notifications.activeNotifications.firstOrNull {
+                    it.key !in before && it.notification.channelId == TaskService.CHANNEL_RESULT &&
+                        it.notification.extras.getCharSequence(Notification.EXTRA_TEXT) == expected
+                }
+            }
+            assertNotNull("missing scheduled-task failure notification", posted)
+        } finally {
+            access.settings.setEnabled(wasEnabled)
+            sh("input keyevent KEYCODE_WAKEUP")
+        }
+    }
+
+    @Test
+    fun scheduledPartialOutcomeKeepsOneShotPlan() {
+        val id = "test-partial-trigger-${System.nanoTime()}"
+        val plan = TriggerDefinition(id, "thread-$id", "执行部分结果测试", System.currentTimeMillis() + 86_400_000)
+        val judge = object : ChatModel {
+            override val capabilities = Capabilities(toolCalls = false, vision = false, contextTokens = 8_000, reasoning = false)
+            override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
+                ModelReply(listOf(Part.Text("""{"outcome":"partial","reason":"只完成了一部分"}""")), StopReason.EndTurn, null)
+        }
+        started++
+        testTasks.lightModelFactory = { _, _ -> judge }
+        try {
+            TriggerRuntime.schedule(context, plan)
+            TriggerRuntime.runNow(context, id)
+            assertEquals(1, model.awaitCall().number)
+            model.answer("已完成一部分")
+
+            val key = pollUntil(5_000) {
+                TriggerRuntime.snapshot(context).windows.firstOrNull { it.triggerId == id }?.key
+            } ?: error("trigger window was not created")
+            val failed = pollUntil(20_000) {
+                TriggerRuntime.snapshot(context).windows.firstOrNull { it.key == key }?.state
+                    ?.takeIf { it == TriggerWindowState.Failed }
+            }
+            assertEquals(TriggerWindowState.Failed, failed)
+            assertNotNull(TriggerRuntime.list(context).singleOrNull { it.id == id })
+        } finally {
+            TriggerRuntime.remove(context, id)
+            testTasks.lightModelFactory = TaskEnvironment.defaultLightModelFactory
+        }
+    }
+
+    @Test
+    fun uiTaskStillWaitsForManualUnlock() {
+        val power = context.getSystemService(PowerManager::class.java)
+        try {
+            start("测试普通任务")
+            assertEquals(1, model.awaitCall().number)
+            DeviceSupport.sleepScreen()
+            assertNotNull("screen did not turn off", pollUntil(5_000) { true.takeIf { !power.isInteractive } })
+
+            model.feed("phone_launch_app", """{"package":"$SETTINGS"}""")
+            assertEquals(TaskState.Held(TaskGate.LOCKED), awaitState { it == TaskState.Held(TaskGate.LOCKED) })
+            Thread.sleep(1_500)
+            assertEquals("ordinary task attempted unattended unlock", TaskState.Held(TaskGate.LOCKED), DeviceTaskState.state.value)
+        } finally {
+            sh("input keyevent KEYCODE_WAKEUP")
+        }
+    }
+
     private companion object {
         const val MAX_TASKS = 4
-        val INTENT by lazy { com.wangzan101.mika.core.prompt.Prompts.role("intent_gate") }
-        val SUMMARY by lazy { com.wangzan101.mika.core.prompt.Prompts.role("stop_summary") }
-        val TITLE by lazy { com.wangzan101.mika.core.prompt.Prompts.role("conversation_title") }
     }
 }

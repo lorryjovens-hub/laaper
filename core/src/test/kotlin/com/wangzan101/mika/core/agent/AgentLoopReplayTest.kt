@@ -7,14 +7,19 @@ import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
 import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.ToolSpec
-import com.wangzan101.mika.core.record.RunEvent
-import com.wangzan101.mika.core.replay.Events
-import com.wangzan101.mika.core.replay.MemRoutes
-import com.wangzan101.mika.core.replay.Notes
-import com.wangzan101.mika.core.replay.PagedScreen
-import com.wangzan101.mika.core.replay.RouteMatcher
-import com.wangzan101.mika.core.replay.ui
-import com.wangzan101.mika.core.verify.Verifier
+import com.wangzan101.mika.core.run.RunId
+import com.wangzan101.mika.core.run.RunInbox
+import com.wangzan101.mika.core.run.RunSpec
+import com.wangzan101.mika.core.run.record.RunEvent
+import com.wangzan101.mika.core.learn.replay.Events
+import com.wangzan101.mika.core.learn.replay.MemRoutes
+import com.wangzan101.mika.core.learn.replay.Notes
+import com.wangzan101.mika.core.learn.replay.PagedScreen
+import com.wangzan101.mika.core.learn.replay.ROUTE_DISABLED_STATE
+import com.wangzan101.mika.core.learn.replay.RouteMatcher
+import com.wangzan101.mika.core.learn.replay.ui
+import com.wangzan101.mika.core.screen.uistate.ActionResult
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,23 +33,22 @@ class AgentLoopReplayTest {
     private fun text(s: String) = ModelReply(listOf(Part.Text(s)), StopReason.EndTurn, null)
     private val finish = text("写好了,屏上有新笔记")
     private val pick = """{"route": 1, "slots": ["今天天气不错"]}"""
-    private val pass = """{"checks": [{"criterion": "t", "status": "met", "quote": "新笔记"}], "verdict": "pass", "reason": "屏上有"}"""
     private val goal = "在备忘录里写今天天气不错"
 
-    private class Run(val sink: Events, val main: FakeModel, val store: MemRoutes, val screen: PagedScreen)
+    private class Run(val sink: Events, val main: FakeModel, val store: MemRoutes, val screen: ScreenPort)
 
     private fun run(
-        screen: PagedScreen = Notes.screen(), store: MemRoutes = MemRoutes(Notes.route()), main: FakeModel = FakeModel(finish),
-        matcher: ChatModel = FakeModel(text(pick)), flags: SpeedFlags = SpeedFlags(replay = true), verifier: Verifier? = null,
-        task: String = goal,
+        screen: ScreenPort = Notes.screen(), store: MemRoutes = MemRoutes(Notes.route()), main: FakeModel = FakeModel(finish),
+        matcher: ChatModel = FakeModel(text(pick)),
+        task: String = goal, replay: Boolean = true,
         /** 交出回答后判的结局(产品里在结果交给用户之后才判);路线只在办成时记成功。 */
         outcome: RunOutcome = RunOutcome.Done,
     ): Run {
         val sink = Events()
         runBlocking {
-            val agent = AgentLoop(main, toolDispatcher(screen), "BASE", sink = sink, flags = flags, verifier = verifier,
+            val agent = AgentLoop(main, toolDispatcher(screen), "BASE", sink = sink,
                 routes = RouteMatcher(matcher, store, null))
-            agent.run(task)
+            if (replay) agent.run(task) else agent.run(RunSpec(RunId("r${++seq}"), task, "t", replay = false), RunInbox())
             agent.noteOutcome(outcome)
         }
         return Run(sink, main, store, screen)
@@ -59,11 +63,21 @@ class AgentLoopReplayTest {
         }
     }
 
-    @Test fun goalsThatNameTheWebAreNotReplayed() {
+    /** 运行说了不回放(评测强制网页渠道)就一开始交给模型,连路线都不去匹配;怎么说的目标都一样。 */
+    @Test fun runsThatTurnReplayOffAreNotReplayed() {
+        for (task in listOf(goal, "用网页$goal", "use the browser: $goal")) {
+            val matcher = FakeModel(text(pick))
+            val r = run(matcher = matcher, task = task, replay = false)
+            assertTrue(task, r.sink.all.filterIsInstance<RunEvent.Replay>().isEmpty())
+            assertTrue(task, matcher.requests.isEmpty())
+        }
+    }
+
+    /** 目标里的说法不决定回不回放:产品里用户说「用网页」照样先看有没有学过的路线。 */
+    @Test fun goalWordingDoesNotTurnReplayOff() {
         val matcher = FakeModel(text(pick))
-        val r = run(matcher = matcher, task = "用网页$goal")
-        assertTrue(r.sink.all.filterIsInstance<RunEvent.Replay>().isEmpty())
-        assertTrue(matcher.requests.isEmpty())
+        run(matcher = matcher, task = "用网页$goal")
+        assertTrue(matcher.requests.isNotEmpty())
     }
 
     @Test fun divergedHandsBackWithSummaryAndFullScreen() {
@@ -103,28 +117,22 @@ class AgentLoopReplayTest {
     }
 
     @Test fun completedStillRequiresAnAnswer() {
-        // 走完了也要模型自己回答;回答核实过才算路线的一次成功:这个回答引用的「新笔记」读到过(字面核对对上了,不用另请核查)
-        val ok = run(main = FakeModel(text("写好了,在「新笔记」里")), verifier = Verifier(FakeModel(text(pass)), null))
+        // 走完了也要模型自己回答;判下来办成才算路线的一次成功
+        val ok = run(main = FakeModel(text("写好了,在「新笔记」里")))
         assertTrue(firstPrompt(ok).contains("All steps of the earlier way of doing this were run"))
         assertEquals(1, ok.main.requests.size)
-        assertTrue(ok.sink.all.none { it is RunEvent.Verifier })
         assertEquals(1, ok.store.m["r1"]!!.successes)
 
-        val gaveUp = run(main = FakeModel(call("end_not_done", """{"message":"没写上"}""")), verifier = Verifier(FakeModel(text(pass)), null))
-        assertTrue(gaveUp.sink.all.none { it is RunEvent.Verifier })
+        val gaveUp = run(main = FakeModel(call("end_not_done", """{"message":"没写上"}""")))
         assertEquals(0, gaveUp.store.m["r1"]!!.successes)
 
-        // 回答里没有可核对的值、也没请核查:判下来办成就记成功(学习看结局,不看核查)
         assertEquals(1, run().store.m["r1"]!!.successes)
-        // 核对过却没对上(退回一次后仍标成未确认):不记成功
-        val doubtful = run(main = FakeModel(text("写好了,在「旧草稿 42 号」里"), text("写好了,在「旧草稿 42 号」里")))
-        assertEquals(0, doubtful.store.m["r1"]!!.successes)
     }
 
     @Test fun routeSuccessOnlyWhenJudgedDone() {
-        // 回答核实过,但判下来只办了一部分、没办成或没判成:都不记成功
+        // 判下来只办了一部分、没办成或没判成:都不记成功
         for (o in listOf(RunOutcome.Partial, RunOutcome.NotPossible, RunOutcome.Unknown)) {
-            val r = run(main = FakeModel(text("写好了,在「新笔记」里")), verifier = Verifier(FakeModel(text(pass)), null), outcome = o)
+            val r = run(main = FakeModel(text("写好了,在「新笔记」里")), outcome = o)
             assertEquals(o.wire, 0, r.store.m["r1"]!!.successes)
         }
     }
@@ -142,12 +150,47 @@ class AgentLoopReplayTest {
         assertTrue(m.requests.isEmpty())
     }
 
-    @Test fun replayOffNoMatcherCall() {
-        val m = FakeModel()
-        val r = run(matcher = m, flags = SpeedFlags.OFF)
-        assertTrue(m.requests.isEmpty())
-        assertTrue(r.sink.all.none { it is RunEvent.Replay })
-        assertTrue(r.screen.typed.isEmpty())
+    // 用户正在用路线里的 App 时没能照着做:环境原因不算对不上,偶尔几次路线不停用;
+    // 同一步一直卡住到上限也停用(长期卡住的路线不再每次白跑),并记下这一笔
+    @Test fun blockedStepsDisableOnlyAfterTheirOwnLimit() {
+        val store = MemRoutes(Notes.route())
+        fun busy() = Notes.screen().let { s -> object : ScreenPort by s {
+            override suspend fun openApp(packageName: String, cold: Boolean) = ActionResult.Failed("app_in_use_by_user")
+        } }
+        val limit = RouteReplay.ROUTE_BLOCKED_TO_DISABLE
+        assertTrue(limit > RouteReplay.ROUTE_MISSES_TO_DISABLE)
+        val runs = List(limit - 1) { run(screen = busy(), store = store) }
+        val r1 = store.m["r1"]!!
+        assertFalse(r1.disabled)
+        assertEquals(0, r1.consecutiveMisses)
+        assertEquals(limit - 1, r1.consecutiveBlocked)
+        assertTrue(runs.all { r -> r.sink.all.none { it is RunEvent.State && it.name == ROUTE_DISABLED_STATE } })
+        val last = run(screen = busy(), store = store)
+        assertTrue(store.m["r1"]!!.disabled)
+        assertEquals(listOf("r1"), last.sink.all.filterIsInstance<RunEvent.State>().filter { it.name == ROUTE_DISABLED_STATE }.map { it.detail })
+    }
+
+    // 卡住之间有一次走过去了(没卡在这里):卡住的次数重新算
+    @Test fun blockedCountResetsWhenReplayGetsPast() {
+        val store = MemRoutes(Notes.route())
+        fun busy() = Notes.screen().let { s -> object : ScreenPort by s {
+            override suspend fun openApp(packageName: String, cold: Boolean) = ActionResult.Failed("app_in_use_by_user")
+        } }
+        repeat(RouteReplay.ROUTE_BLOCKED_TO_DISABLE - 1) { run(screen = busy(), store = store) }
+        run(store = store)
+        repeat(RouteReplay.ROUTE_BLOCKED_TO_DISABLE - 1) { run(screen = busy(), store = store) }
+        assertFalse(store.m["r1"]!!.disabled)
+    }
+
+    // 页面两次和记录对不上:路线停用,任务里记下这一笔(结果卡片据此告诉用户)
+    @Test fun disablingRouteIsRecorded() {
+        val store = MemRoutes(Notes.route())
+        fun broken() = Notes.screen().apply { pages["home"] = listOf(ui("@e4", "text", "请先登录", listOf(0, 0, 999, 60), clickable = false)) }
+        val first = run(screen = broken(), store = store)
+        assertTrue(first.sink.all.none { it is RunEvent.State && it.name == ROUTE_DISABLED_STATE })
+        val second = run(screen = broken(), store = store)
+        val noted = second.sink.all.filterIsInstance<RunEvent.State>().filter { it.name == ROUTE_DISABLED_STATE }
+        assertEquals(listOf("r1"), noted.map { it.detail })
     }
 
     @Test fun noModelCallsDuringReplay() {
@@ -163,7 +206,7 @@ class AgentLoopReplayTest {
         val sink = Events()
         val matcher = FakeModel(text(pick))
         runBlocking {
-            AgentLoop(main, toolDispatcher(s), "BASE", sink = sink, flags = SpeedFlags(replay = true),
+            AgentLoop(main, toolDispatcher(s), "BASE", sink = sink,
                 routes = RouteMatcher(matcher, MemRoutes(Notes.route()), null)).run(goal)
         }
         assertEquals(listOf("今天天气不错"), typedWhenFirstAsked)

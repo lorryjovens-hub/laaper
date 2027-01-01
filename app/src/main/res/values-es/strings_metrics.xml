@@ -5,7 +5,6 @@
     <string name="metrics_act">Acciones</string>
     <string name="metrics_other">Otros (esperas, reintentos)</string>
     <string name="metrics_title">Estadísticas de ejecución</string>
-    <string name="metrics_sub">Tiempo, idas y vueltas al modelo y tokens de las últimas ejecuciones</string>
     <string name="metrics_empty">Aún no hay estadísticas. Pídele algo a Laaper y quedará registrado aquí.</string>
     <string name="metrics_note">Solo se cuentan las últimas %1$d ejecuciones en este teléfono. El tiempo empieza cuando Laaper se pone a trabajar; la primera respuesta es cuando ves por primera vez lo que está haciendo.</string>
     <string name="metrics_copy">Copiar JSON</string>
@@ -29,7 +28,8 @@
     <string name="metrics_output_tokens">Tokens de salida</string>
     <string name="usage_cached">Aciertos de caché</string>
     <string name="metrics_no_usage">Sin uso informado</string>
-    <string name="metrics_all_calls">Todas las solicitudes al modelo</string>
+    <string name="metrics_all_calls">Todas las llamadas lógicas al modelo</string>
+    <string name="metrics_all_http_calls">Todas las solicitudes HTTP</string>
     <plurals name="metrics_all_calls_value">
         <item quantity="one">%1$d (incl. llamadas auxiliares y reintentos)</item>
         <item quantity="many">%1$d (incl. llamadas auxiliares y reintentos)</item>

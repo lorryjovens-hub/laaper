@@ -3,6 +3,7 @@ package com.wangzan101.mika.core.cap.phone
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.prompt.Prompts
 import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
+import com.wangzan101.mika.core.model.takeWhole
 import com.wangzan101.mika.core.run.waitOrSteer
 import com.wangzan101.mika.core.tool.failCode
 import com.wangzan101.mika.core.tool.ArgError
@@ -20,8 +21,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
-import com.wangzan101.mika.core.uistate.screen
-import com.wangzan101.mika.core.uistate.session
+import com.wangzan101.mika.core.screen.uistate.screen
+import com.wangzan101.mika.core.screen.uistate.session
 
 /** 根据每一步读到的当前无障碍树重新定位目标,然后把动作交回统一执行入口。 */
 internal object PhoneRun : PhoneTool {
@@ -59,6 +60,7 @@ internal object PhoneRun : PhoneTool {
         val sub = ctx.sub ?: return failed("actions_unavailable")
         val steps = mutableListOf<JsonObject>()
         var stop: String? = null
+        var typedFieldPicks = 0
         var finalScreen: JsonObject? = null
         for ((index, raw) in commands.withIndex()) {
             val command = raw as? JsonObject ?: throw ArgError("commands[$index]", "must be an object")
@@ -71,6 +73,8 @@ internal object PhoneRun : PhoneTool {
                 steps += row(index, op, false, stop, executed = false)
                 break
             }
+            // 有筛选条件的 observe 复用已有查询与脱敏,只带回当时的可访问名称,不把下一屏误认成这一步。
+            val collect = op == "observe" && listOf("targetText", "resourceId", "role").any { command.string(it) != null }
             val result = when (op) {
                 "launch" -> {
                     val pkg = command.string("packageName") ?: throw ArgError("commands[$index].packageName", "required")
@@ -78,6 +82,7 @@ internal object PhoneRun : PhoneTool {
                 }
                 "tap", "type", "clear" -> {
                     val target = select(sub, ctx, index, command, op != "tap")
+                    if (target.typedField) typedFieldPicks++
                     if (target.error != null) {
                         stop = target.error
                         steps += row(index, op, false, stop, executed = false)
@@ -128,18 +133,28 @@ internal object PhoneRun : PhoneTool {
                     if (found == null) failCode(SKIPPED_FOR_NEW_MESSAGE)
                     else ToolExecution(buildJsonObject { put("ok", found); if (!found) put("error", "condition_unmet") })
                 }
-                else -> run(sub, ctx, index, "phone_list_elements", JsonObject(emptyMap()))
+                else -> if (collect) {
+                    run(sub, ctx, index, "phone_query", buildJsonObject {
+                        command.string("targetText")?.let { put("text", it) }
+                        command.string("resourceId")?.let { put("resourceId", it) }
+                        command.string("role")?.let { put("role", it) }
+                        put("limit", 3)
+                    })
+                } else run(sub, ctx, index, "phone_list_elements", JsonObject(emptyMap()))
             }
             val content = result.content
             val ok = content["ok"] == JsonPrimitive(true)
             val error = (content["error"] as? JsonPrimitive)?.contentOrNull
-            steps += row(index, op, ok, error, content["executed"] != JsonPrimitive(false))
+            val step = row(index, op, ok, error, content["executed"] != JsonPrimitive(false))
+            steps += if (collect && ok) withValues(step, content) else step
             (content["screen"] as? JsonObject)?.let { finalScreen = it }
-            if (op == "observe") finalScreen = content
+            if (op == "observe" && !collect) finalScreen = content
             if (!ok) { stop = error ?: "failed"; break }
             if (content["app_switched"] != null) { stop = "app_switched"; break }
             if (content["opened"] != null) { stop = "opened_elsewhere"; break }
-            if ((content["screen"] as? JsonObject)?.get("imageReason") != null) { stop = "screen_needs_review"; break }
+            val screen = content["screen"] as? JsonObject
+            if (content["captureError"] != null || screen?.get("captureError") != null) { stop = "display_capture_unavailable"; break }
+            if (screen?.get("imageReason") != null) { stop = "screen_needs_review"; break }
         }
         val last = run(sub, ctx, commands.size, "phone_list_elements", JsonObject(emptyMap()))
         if (last.content["ok"] == JsonPrimitive(true)) finalScreen = last.content
@@ -150,13 +165,18 @@ internal object PhoneRun : PhoneTool {
             put("completed", steps.count { it["ok"] == JsonPrimitive(true) })
             put("total", commands.size)
             put("steps", JsonArray(steps))
+            if (typedFieldPicks > 0) put("typedFieldPick", typedFieldPicks)
             finalScreen?.let { put("screen", it) }
         })
     }
 
-    private data class Target(val ref: String? = null, val snapshotId: String? = null, val error: String? = null)
+    private data class Target(val ref: String? = null, val snapshotId: String? = null, val error: String? = null, val typedField: Boolean = false)
 
     private suspend fun select(sub: SubActions, ctx: ToolContext, index: Int, command: JsonObject, editable: Boolean): Target {
+        // 复合工具(do_each 的 @item)直接给 ref + snapshotId:跳过按字重找,原样点。
+        val directRef = command.string("ref")
+        val directSid = command.string("snapshotId")
+        if (directRef != null && directSid != null) return Target(ref = directRef, snapshotId = directSid)
         val text = command.string("targetText")
         val id = command.string("resourceId")
         val role = command.string("role")
@@ -179,6 +199,18 @@ internal object PhoneRun : PhoneTool {
             val preferred = items.filter { it[if (editable) "editable" else "clickable"] == JsonPrimitive(true) }
             preferred.takeIf { it.isNotEmpty() } ?: items
         }
+        // 同名的输入框有多个(例如搜索页里真正的搜索框和背后同名的占位框):这次任务先前用 phone_type_text 打字成功过的那个 resourceId
+        // 恰好只对上一个就用它;对不上照旧 ambiguous_target
+        val app = (query.content["currentApp"] as? JsonPrimitive)?.contentOrNull
+        if (editable && exact.isNotEmpty() && candidates.size > 1 && !app.isNullOrBlank() &&
+            candidates.all { it["editable"] == JsonPrimitive(true) } && ctx.typedResourceIds.isNotEmpty()) {
+            val typed = candidates.distinctBy { (it[refKey] ?: it["ref"]).toString() }
+                .filter { field ->
+                    val resourceId = (field["resourceId"] as? JsonPrimitive)?.contentOrNull
+                    resourceId != null && (app to resourceId) in ctx.typedResourceIds
+                }
+            if (typed.size == 1) return Target(((typed.single()[refKey] ?: typed.single()["ref"]) as JsonPrimitive).content, sid, typedField = true)
+        }
         if (candidates.size != 1) return Target(error = if (candidates.isEmpty()) "target_not_found" else "ambiguous_target")
         return Target(((candidates.single()[refKey] ?: candidates.single()["ref"]) as JsonPrimitive).content, sid)
     }
@@ -196,6 +228,15 @@ internal object PhoneRun : PhoneTool {
     private suspend fun hasText(ctx: ToolContext, text: String): Boolean {
         val snapshot = ctx.session.peek() ?: return false
         return PhoneAutomationEngine.find(snapshot, PhoneAutomationEngine.Query(text = text), 1)["total"] != JsonPrimitive(0)
+    }
+
+    private fun withValues(step: JsonObject, result: JsonObject) = buildJsonObject {
+        step.forEach { (key, value) -> put(key, value) }
+        val matches = (result["matches"] as? JsonArray).orEmpty()
+        val rows = matches.take(3)
+        val labels = rows.mapNotNull { (it as? JsonObject)?.string("name") }
+        put("values", JsonArray(labels.map { JsonPrimitive(it.takeWhole(96)) }))
+        if (matches.size > 3 || labels.any { it.length > 96 } || result["truncated"] == JsonPrimitive(true)) put("truncated", true)
     }
 
     private fun row(index: Int, op: String, ok: Boolean, error: String?, executed: Boolean) = buildJsonObject {

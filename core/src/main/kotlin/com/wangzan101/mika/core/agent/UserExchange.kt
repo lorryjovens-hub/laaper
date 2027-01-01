@@ -2,13 +2,14 @@ package com.wangzan101.mika.core.agent
 
 import com.wangzan101.mika.core.action.ConfirmChoice
 import com.wangzan101.mika.core.action.Refusals
-import com.wangzan101.mika.core.gate.ConfirmationGate
-import com.wangzan101.mika.core.gate.DeclareResult
+import com.wangzan101.mika.core.safety.gate.ConfirmationGate
+import com.wangzan101.mika.core.safety.gate.DeclareResult
+import com.wangzan101.mika.core.safety.gate.TargetAppRestoreFailed
 import com.wangzan101.mika.core.general.RequestConfirmation
-import com.wangzan101.mika.core.memory.UserUtterances
+import com.wangzan101.mika.core.learn.memory.UserUtterances
 import com.wangzan101.mika.core.prompt.Feedback
-import com.wangzan101.mika.core.record.Redactor
-import com.wangzan101.mika.core.record.RunEvent
+import com.wangzan101.mika.core.run.record.Redactor
+import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.tool.HandBack
 import com.wangzan101.mika.core.tool.HandBackOutcome
 import com.wangzan101.mika.core.tool.Outcome
@@ -83,6 +84,15 @@ internal class UserExchange(
     fun answerInput(text: String, askId: String? = null): Boolean =
         if (matches(askId)) inputReply?.complete(text) ?: false else false
 
+    /** 渠道的新指令取代旧提问：结束这次等待，不让旧任务无限占着会话。 */
+    fun cancelInput(askId: String): Boolean {
+        val ask = activeAsk
+        if (ask?.askId != askId || ask.kind != Delivery.Ask.Kind.Input) return false
+        val pending = inputReply ?: return false
+        pending.cancel()
+        return true
+    }
+
     fun answerConfirmation(choice: ConfirmChoice, askId: String? = null): Boolean =
         if (matches(askId)) confirmationReply?.complete(choice) ?: false else false
 
@@ -95,20 +105,22 @@ internal class UserExchange(
     }
 
     /** 等用户回答追问,最多 [inputTimeoutMs];超时返回 null。用户的回答可能是验证码一类,不记。 */
-    suspend fun awaitAnswer(prompt: String, options: List<String>?): String? {
+    suspend fun awaitAnswer(prompt: String, options: List<String>?, ownerOnly: Boolean = false): String? {
         if (provenance.attendance == Attendance.Unattended) return null
         val pending = CompletableDeferred<String>().also { inputReply = it }
         val ask = ask(Delivery.Ask.Kind.Input, prompt)
-        activeAsk = ask
-        setState(TaskState.WaitingInput(prompt, options))
-        emit(RunEvent.State(now(), "waiting_input", detail(prompt)))
+        // 机主确认仅由手机的状态订阅呈现，不向消息渠道发布问题或可回答的编号。
+        activeAsk = ask.takeUnless { ownerOnly }
+        setState(TaskState.WaitingInput(prompt, options, ownerOnly))
+        val eventDetail = if (ownerOnly) "owner_confirmation" else detail(prompt)
+        emit(RunEvent.State(now(), "waiting_input", eventDetail))
         return try {
-            if (announce(ask) == DeliveryState.Failed) null
+            if (!ownerOnly && announce(ask) == DeliveryState.Failed) null
             else withTimeoutOrNull(inputTimeoutMs) { pending.await() }
         } finally {
             inputReply = null
-            resolve(ask)
-        }.also { if (it == null) emit(RunEvent.State(now(), "no_answer", detail(prompt))) else utterances()?.add(UserWords.said(com.wangzan101.mika.core.userscreen.UserScreenMessage.parse(it).words, tools)) }?.let { answerText(it) }
+            if (!ownerOnly) resolve(ask)
+        }.also { if (it == null) emit(RunEvent.State(now(), "no_answer", eventDetail)) else utterances()?.add(UserWords.said(com.wangzan101.mika.core.screen.user.UserScreenMessage.parse(it).words, tools)) }?.let { answerText(it) }
     }
 
     suspend fun input(o: Outcome.Input, running: TaskState): ToolExecution {
@@ -122,20 +134,25 @@ internal class UserExchange(
         })
     }
 
-    /** 等用户交回;取消任务(aborted)时返回 null。没交回就不说成交回了:跳过、超时不算失败,但如实告诉模型。 */
+    /** 等用户交回;只有用户主动取消任务(aborted)时返回 null。无人在场、子任务或送达失败时返回结构化结果,让模型调整策略或说明阻塞。 */
     suspend fun takeover(o: Outcome.Takeover, running: TaskState): ToolExecution? {
-        if (provenance.attendance == Attendance.Unattended || provenance.origin == RunOrigin.Child) return null
+        if (provenance.attendance == Attendance.Unattended || provenance.origin == RunOrigin.Child) {
+            return unavailableTakeover(o, running, UNATTENDED_TAKEOVER_MESSAGE, durationMs = 0L)
+        }
         val pending = CompletableDeferred<HandBack>().also { takeoverReply = it }
         val ask = ask(Delivery.Ask.Kind.Takeover, o.message)
         activeAsk = ask
         setState(TaskState.WaitingTakeover(o.reason, o.message, o.item, o.amount, o.address))
-        emit(RunEvent.State(now(), "waiting_takeover", detail(o.message)))
         val since = now()
         val back = try {
-            if (announce(ask) == DeliveryState.Failed) return null
-            if (provenance.attendance == Attendance.Reachable) withTimeoutOrNull(inputTimeoutMs) { pending.await() }
-            else pending.await()
-        } finally { takeoverReply = null; resolve(ask) } ?: return null
+            if (announce(ask) == DeliveryState.Failed) null
+            else {
+                emit(RunEvent.State(now(), "waiting_takeover", detail(o.message)))
+                pending.await()
+            }
+        } finally { takeoverReply = null; resolve(ask) } ?: return unavailableTakeover(
+            o, running, TAKEOVER_DELIVERY_FAILED_MESSAGE, durationMs = now() - since,
+        )
         back.note?.let { utterances()?.add(it) }
         tools.noteTakeover(o.reason, back)
         val outcome = if (back.userFinished && back.outcome == HandBackOutcome.complete) "user_finished" else back.outcome.name
@@ -145,10 +162,11 @@ internal class UserExchange(
         return ToolExecution(buildJsonObject {
             put("outcome", back.outcome.name)
             if (back.outcome == HandBackOutcome.complete) {
-                put("ok", true)
+                put("ok", back.appReturnFailure == null)
                 put("durationMs", back.durationMs ?: (now() - since))
                 back.inputCount?.let { put("inputCount", it) }
                 back.stoppedAt?.let { put("stoppedAt", it) }
+                back.url?.let { put("url", it) }
                 put("note", HANDBACK_NOTE)
                 if (back.userFinished) { put("userFinished", true); put("instruction", USER_FINISHED_PROMPT) }
                 back.note?.takeIf { it.isNotBlank() }?.let { put("userNote", it) }
@@ -158,6 +176,28 @@ internal class UserExchange(
                 put("counts_as_failure", false)
                 put("note", NO_HANDBACK_NOTE)
             }
+            back.appReturnFailure?.let {
+                put("error", TargetAppRestoreFailed.CODE)
+                put("message", it)
+                put("recoverable", true)
+                put("counts_as_failure", false)
+            }
+        })
+    }
+
+    private fun unavailableTakeover(o: Outcome.Takeover, running: TaskState, message: String, durationMs: Long): ToolExecution {
+        tools.noteTakeoverUnavailable(o.reason)
+        emit(RunEvent.Takeover(now(), o.reason, "unavailable", durationMs, null))
+        setState(running)
+        return ToolExecution(buildJsonObject {
+            put("ok", false)
+            put("outcome", "unavailable")
+            put("error", TAKEOVER_UNAVAILABLE)
+            put("reason", TAKEOVER_UNAVAILABLE)
+            put("message", message)
+            put("recoverable", false)
+            put("counts_as_failure", false)
+            put("note", NO_HANDBACK_NOTE)
         })
     }
 
@@ -173,7 +213,7 @@ internal class UserExchange(
             put("ok", false); put("error", code); put("message", message)
             put("recoverable", recoverable); put("counts_as_failure", false)
         })
-        when (g.declare(r, o.foregroundApp)) {
+        when (g.declare(r, o.foregroundApp, o.taskWide)) {
             DeclareResult.Mismatch -> {
                 emit(event("mismatch"))
                 return ToolExecution(buildJsonObject {
@@ -189,24 +229,29 @@ internal class UserExchange(
             DeclareResult.Unsupported -> return error("payment_requires_takeover", Refusals.PAYMENT_TAKEOVER, recoverable = true)
             DeclareResult.Pending -> Unit
         }
-        if (provenance.attendance == Attendance.Unattended || provenance.origin == RunOrigin.Child) {
-            g.decide(ConfirmChoice.Deny, step)
-            emit(event("declined_unattended"))
-            return error("confirmation_declined", CONFIRMATION_DECLINED, recoverable = false)
-        }
-        // 付款只在手机上同意:渠道、定时、MCP 发起的任务不问
-        if (provenance.origin != RunOrigin.Ui) {
+        // 付款只在手机上、有人在时同意:渠道、定时、MCP 发起的任务不问
+        if (o.payment && (provenance.origin != RunOrigin.Ui || provenance.attendance == Attendance.Unattended)) {
             g.decide(ConfirmChoice.Deny, step)
             emit(event("declined_remote"))
             return error("confirmation_declined", CONFIRMATION_DECLINED, recoverable = false)
         }
+        // 工具声明要问的(拨号、重置清空):手机上问;机主私聊里的任务在那段私聊里问;定时任务问机主绑定的渠道。
+        // 问不到人(没有绑定渠道的定时任务、群聊、电脑、子任务)就不做,告诉模型这一步在等机主同意
+        val reachable = provenance.ownerTask &&
+            if (provenance.origin == RunOrigin.Ui) provenance.attendance != Attendance.Unattended else interaction.remote
+        if (!reachable) {
+            g.decide(ConfirmChoice.Deny, step)
+            emit(event("unreachable"))
+            return ToolExecution(Refusals.unavailable())
+        }
         val pending = CompletableDeferred<ConfirmChoice>().also { confirmationReply = it }
-        val ask = ask(Delivery.Ask.Kind.Confirm, "${r.action.name}: ${r.target} ${r.content}")
+        val ask = ask(Delivery.Ask.Kind.Confirm, listOfNotNull(r.target.takeIf { it.isNotBlank() && it !in r.content }, r.content, r.amount)
+            .joinToString(" "))
         activeAsk = ask
-        setState(TaskState.WaitingConfirmation(r))
+        setState(TaskState.WaitingConfirmation(r, o.taskWide))
         emit(event(null))
         // 没人回答(不在手机旁)就按不同意,绝不自动同意
-        val timeout = if (provenance.attendance == Attendance.Reachable) confirmTimeoutMs ?: 15 * 60_000L else confirmTimeoutMs
+        val timeout = if (provenance.attendance == Attendance.Reachable || interaction.remote) confirmTimeoutMs ?: 15 * 60_000L else confirmTimeoutMs
         val answer = try {
             if (announce(ask) == DeliveryState.Failed) null
             else if (timeout == null) pending.await() else withTimeoutOrNull(timeout) { pending.await() }
@@ -216,6 +261,7 @@ internal class UserExchange(
         setState(running)
         emit(event(when {
             answer == null -> "timed_out"
+            choice == ConfirmChoice.Task && o.taskWide -> "approved_for_task"
             choice.approved -> "approved"
             else -> "declined"
         }))
@@ -232,5 +278,10 @@ internal class UserExchange(
         val USER_FINISHED_PROMPT: String get() = Feedback["user_finished_prompt"]
         val CONFIRMATION_DECLINED: String get() = Feedback["confirmation_declined"]
         val CONFIRMATION_APPROVED: String get() = Feedback["confirmation_approved"]
+        internal const val TAKEOVER_UNAVAILABLE = "takeover_unavailable"
+        internal const val UNATTENDED_TAKEOVER_MESSAGE =
+            "This run cannot hand control to the user because no user is present. Try another way, or call end_not_done explaining what blocked the task."
+        internal const val TAKEOVER_DELIVERY_FAILED_MESSAGE =
+            "Could not deliver the takeover request to the user. Try another way, or call end_not_done explaining what blocked the task."
     }
 }

@@ -1,7 +1,7 @@
 package com.wangzan101.mika.cap.sandbox
 
 import androidx.annotation.VisibleForTesting
-import com.wangzan101.mika.core.knowledge.GuideCatalog
+import com.wangzan101.mika.core.learn.knowledge.GuideCatalog
 import com.wangzan101.mika.core.cap.sandbox.RootfsExtractor
 import com.wangzan101.mika.core.workspace.SandboxError
 import com.wangzan101.mika.core.workspace.SandboxPaths
@@ -31,7 +31,13 @@ object SkillsSync {
     @VisibleForTesting
     @Volatile var extraForTests: Map<String, ByteArray> = emptyMap()
 
-    val bundled: Map<String, ByteArray> get() = if (extraForTests.isEmpty()) packaged else packaged + extraForTests
+    /** 用户导入的标准技能(在用、试用的)要放进 `imported/<name>/` 的文件;MikaApp 接上个人技能存储。 */
+    @Volatile var imported: () -> Map<String, ByteArray> = { emptyMap() }
+
+    val bundled: Map<String, ByteArray> get() {
+        val extra = runCatching(imported).getOrDefault(emptyMap())
+        return if (extraForTests.isEmpty() && extra.isEmpty()) packaged else packaged + extra + extraForTests
+    }
 
     /**
      * 和安装、重置经 [SandboxTree] 互斥(安装里的这一步就在安装持有的许可里跑);[proceed] 在拿到许可后再看一次:
@@ -53,8 +59,6 @@ object SkillsSync {
             // 技能目录沙箱写得动:整棵删要按句柄走,中途被换成链接的目录不跟进去
             dirs.gate.deleteTree(dirs.root, dirs.skills.name)
             check(staging.renameTo(dirs.skills)) { "could not move synced skills into place" }
-            // 旧版本按标记文件判断,已不再使用
-            File(dirs.root, "skills.sha256").delete()
         }
     } }
 
@@ -96,8 +100,8 @@ object SkillsSync {
         }
     }
 
-    /** 打包的技能脚本远小于此;沙箱里塞进来的大文件不读进内存,直接当不一致重新同步。 */
-    private const val MAX_ON_DISK = 64L shl 20
+    /** 打包的技能脚本加上导入的技能(每份最多 10 MB)远小于此;沙箱里塞进来的大文件不读进内存,直接当不一致重新同步。 */
+    private const val MAX_ON_DISK = 256L shl 20
 
     internal fun hashOf(files: Map<String, ByteArray>): String {
         val md = MessageDigest.getInstance("SHA-256")

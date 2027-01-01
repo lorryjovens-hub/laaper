@@ -35,6 +35,47 @@ class OpenAiCompatModelTest {
     private fun body(): kotlinx.serialization.json.JsonObject =
         Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
 
+    /** Key 里的换行或中文不能在构造请求时把进程打掉,也不能把 Key 发出去。 */
+    @Test fun illegalApiKeyFailsBeforeAnyRequest() = runTest {
+        val newline = runCatching { model(key = "sk-\nabc").complete("s", user, emptyList()) }.exceptionOrNull()
+        val chinese = runCatching { model(key = "密钥：sk").complete("s", user, emptyList()) }.exceptionOrNull()
+        assertTrue(newline is ModelError.IllegalHeader)
+        assertTrue(chinese is ModelError.IllegalHeader)
+        assertEquals(0, server.requestCount)
+    }
+
+    /** 密钥被拒的回调要带上 HTTP 状态码(接线处据此区分 429 冷却与 401/403 耗尽),并就地换下一把 key 重试。 */
+    @Test fun keyRejectionCallbackCarriesStatusAndRotates() = runTest {
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"message":"bad key"}}"""))
+        server.enqueue(ok("""{"choices":[{"message":{"content":"hi"}}]}"""))
+        val keys = ArrayDeque(listOf("sk-bad", "sk-good"))
+        val rejected = mutableListOf<Triple<String, Long?, Int>>()
+        val m = OpenAiCompatModel(
+            server.url("/v1").toString().trimEnd('/'), "sk-static", "m", caps(), OkHttpClient(),
+            keySupplier = { keys.removeFirstOrNull() },
+            keyLedger = { key, retryMs, status -> rejected += Triple(key, retryMs, status) },
+        )
+        val r = m.complete("sys", user, emptyList())
+        assertEquals(listOf(Triple("sk-bad", null, 401)), rejected)
+        assertEquals("Bearer sk-bad", server.takeRequest().getHeader("Authorization"))
+        assertEquals("Bearer sk-good", server.takeRequest().getHeader("Authorization"))
+        assertEquals("hi", r.parts.filterIsInstance<Part.Text>().joinToString("") { it.text })
+    }
+
+    @Test fun keyRejectionCallbackReportsRateLimitStatus() = runTest {
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("retry-after", "7"))
+        server.enqueue(ok("""{"choices":[{"message":{"content":"hi"}}]}"""))
+        val keys = ArrayDeque(listOf("sk-a", "sk-b"))
+        val rejected = mutableListOf<Triple<String, Long?, Int>>()
+        val m = OpenAiCompatModel(
+            server.url("/v1").toString().trimEnd('/'), null, "m", caps(), OkHttpClient(),
+            keySupplier = { keys.removeFirstOrNull() },
+            keyLedger = { key, retryMs, status -> rejected += Triple(key, retryMs, status) },
+        )
+        m.complete("sys", user, emptyList())
+        assertEquals(listOf(Triple("sk-a", 7_000L, 429)), rejected)
+    }
+
     @Test fun parsesToolCalls() = runTest {
         server.enqueue(ok("""{"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"phone_tap","arguments":"{\"ref\":\"a1\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4}}}"""))
         val r = model().complete("sys", user, listOf(ToolSpec("phone_tap", "d", """{"type":"object"}""")))
@@ -47,6 +88,49 @@ class OpenAiCompatModelTest {
         val j = Json.parseToJsonElement(req.body.readUtf8()).jsonObject
         assertEquals("system", j["messages"]!!.jsonArray[0].jsonObject["role"]!!.jsonPrimitive.content)
         assertEquals("function", j["tools"]!!.jsonArray[0].jsonObject["type"]!!.jsonPrimitive.content)
+    }
+
+    /**
+     * AgentScope Platform 一类的兼容端点:非流式回复认了 `finishReason: tool_calls`,但 message 里根本没有 `tool_calls`,
+     * 字段全是 camelCase。不能把这种回复当成「没调用工具」(探测会判成模型不支持工具),要改用流式重发;
+     * 这点记在这个模型上,之后的请求直接走流式,不再多花一次非流式请求。
+     */
+    @Test fun nonStreamReplyClaimingToolCallsFallsBackToStreamingOnce() = runTest {
+        fun toolStream() = MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+            listOf(
+                """{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}""",
+                """{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_1","type":"function","index":0,"function":{"name":"ping","arguments":""}}]}}]}""",
+                """{"choices":[{"index":0,"delta":{"tool_calls":[{"type":"function","index":0,"function":{"arguments":"{}"}}]}}]}""",
+                """{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}""",
+                "[DONE]",
+            ).joinToString("") { "data: $it\n\n" },
+        )
+        val m = model()
+        val tools = listOf(ToolSpec("ping", "d", """{"type":"object"}"""))
+
+        server.enqueue(ok("""{"id":"x","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"","stringContent":""},"finishReason":"tool_calls"}],"usage":{"promptTokens":290,"completionTokens":38,"totalTokens":328}}"""))
+        server.enqueue(toolStream())
+        val first = m.complete("sys", user, tools)
+        assertTrue(first.parts.contains(Part.ToolCall("call_1", "ping", "{}")))
+        assertEquals(StopReason.ToolUse, first.stopReason)
+        assertEquals("false", body()["stream"]!!.jsonPrimitive.content)
+        assertEquals("true", body()["stream"]!!.jsonPrimitive.content)
+
+        // 第二次直接走流式:只花一次请求
+        server.enqueue(toolStream())
+        val second = m.complete("sys", user, tools)
+        assertTrue(second.parts.contains(Part.ToolCall("call_1", "ping", "{}")))
+        assertEquals("true", body()["stream"]!!.jsonPrimitive.content)
+        assertEquals(3, server.requestCount)
+    }
+
+    /** camelCase 的非流式回复:正文在 `stringContent`,usage 用 `promptTokens` 一类,照常读出来。 */
+    @Test fun camelCaseReplyFieldsAreRead() = runTest {
+        server.enqueue(ok("""{"choices":[{"message":{"role":"assistant","content":"","stringContent":"你好"},"finishReason":"stop"}],"usage":{"promptTokens":12,"completionTokens":2,"totalTokens":14}}"""))
+        val r = model().complete("sys", user, emptyList())
+        assertEquals(listOf(Part.Text("你好")), r.parts)
+        assertEquals(StopReason.EndTurn, r.stopReason)
+        assertEquals(Usage(12, 2), r.usage)
     }
 
     @Test fun omitsToolsAndAuthWhenEmpty() = runTest {
@@ -87,6 +171,72 @@ class OpenAiCompatModelTest {
         assertEquals(StopReason.ToolUse, r.stopReason)
     }
 
+    /** 流式请求超长:回 400 的照常认;回 200、在事件流里给一帧错误的,说的是超长也认成超长,别的错误照旧。 */
+    @Test fun contextTooLongIsRecognizedWhenStreaming() = runTest {
+        suspend fun streamError(resp: MockResponse): ModelError {
+            server.enqueue(resp)
+            return try { model().completeStreaming("s", user, emptyList()) {}; throw AssertionError("no error") } catch (e: ModelError) { e }
+        }
+        assertTrue(streamError(MockResponse().setResponseCode(400).setBody("""{"error":{"code":400,"message":"request (25123 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":25123,"n_ctx":16384}}""")) is ModelError.ContextTooLong)
+        fun frame(message: String) = MockResponse().setHeader("Content-Type", "text/event-stream")
+            .setBody("data: {\"error\":{\"object\":\"error\",\"message\":\"$message\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}}\n\ndata: [DONE]\n\n")
+        assertTrue(streamError(frame("The input (25123 tokens) is longer than the model's context length (16384 tokens).")) is ModelError.ContextTooLong)
+        assertTrue(streamError(frame("bad input")) is ModelError.BadResponse)
+    }
+
+    /** 目录没给输出上限不发 max_tokens;给了就发,服务端 400 点名 max_tokens 时去掉重发一次,之后不再带。 */
+    @Test fun maxTokensOnlyWhenKnownAndDroppedWhenRejected() = runTest {
+        server.enqueue(ok("""{"choices":[{"message":{"content":"a"}}]}"""))
+        model().complete("s", user, emptyList())
+        assertFalse(body().containsKey("max_tokens"))
+
+        val m = OpenAiCompatModel(server.url("/v1").toString().trimEnd('/'), "sk", "m", Capabilities(true, false, 128000, false, maxOutputTokens = 8192), OkHttpClient())
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"max_tokens is too large: 8192 > 4096"}}"""))
+        server.enqueue(ok("""{"choices":[{"message":{"content":"a"}}]}"""))
+        server.enqueue(ok("""{"choices":[{"message":{"content":"b"}}]}"""))
+        m.complete("s", user, emptyList())
+        m.complete("s", user, emptyList())
+        assertEquals("8192", body()["max_tokens"]!!.jsonPrimitive.content)
+        assertFalse(body().containsKey("max_tokens"))
+        assertFalse(body().containsKey("max_tokens"))
+    }
+
+    /** 流里的坏帧、空流都标成流内错误(可重试/换模型);非流式回包格式不对仍是确定性错误。 */
+    @Test fun badFramesInStreamAreStreamFaults() = runTest {
+        suspend fun err(body: String): Throwable? {
+            server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(body))
+            return runCatching { model().completeStreaming("s", user, emptyList()) {} }.exceptionOrNull()
+        }
+        for (e in listOf(err("data: {broken\n\n"), err("data: [DONE]\n\n"))) {
+            assertTrue("$e", e is ModelError.BadResponse && ModelErrors.streamFault(e))
+        }
+        server.enqueue(ok("not json"))
+        val plain = runCatching { model().complete("s", user, emptyList()) }.exceptionOrNull()
+        assertTrue("$plain", plain is ModelError.BadResponse && !ModelErrors.transient(plain))
+    }
+
+    @Test fun streamingRateLimitAndOverloadErrorsAreClassified() = runTest {
+        suspend fun streamError(type: String): ModelError {
+            server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+                "data: {\"error\":{\"type\":\"$type\",\"message\":\"busy\"}}\n\ndata: [DONE]\n\n",
+            ))
+            return try {
+                model().completeStreaming("s", user, emptyList()) {}
+                throw AssertionError("expected ModelError")
+            } catch (e: ModelError) { e }
+        }
+
+        assertTrue(streamError("rate_limit_error") is ModelError.RateLimited)
+        val overloaded = streamError("overloaded_error") as ModelError.Server
+        assertEquals(529, overloaded.status)
+        assertTrue(overloaded.message.orEmpty().contains("busy"))
+        // OpenAI 兼容端点偶发的 server_error:按 5xx 走重试和备援。
+        val serverError = streamError("server_error") as ModelError.Server
+        assertEquals(500, serverError.status)
+        assertTrue(serverError.message.orEmpty().contains("busy"))
+        assertTrue(ModelErrors.transient(serverError))
+    }
+
     /** 整份回复已经收全,只是没发 `[DONE]`:照常说完,不当成流提前断了。 */
     @Test fun eventStreamWithoutDoneStillFinishes() = runTest {
         server.enqueue(
@@ -96,6 +246,28 @@ class OpenAiCompatModelTest {
         val r = model().complete("s", user, emptyList())
         assertEquals(listOf(Part.Text("好")), r.parts)
         assertEquals(StopReason.EndTurn, r.stopReason)
+    }
+
+    /** 网关用空的 `data:` 行保活:这种事件没有内容,跳过,不当成坏 JSON 把整条回复打断。 */
+    @Test fun emptyDataEventsAreSkipped() = runTest {
+        val body = "data: {\"choices\":[{\"delta\":{\"content\":\"先\"}}]}\n\n" +
+            "data:\n\n" + "data: \n\n" +
+            "data: {\"choices\":[{\"delta\":{\"content\":\"好\"},\"finish_reason\":\"stop\"}]}\n\n" +
+            "data: [DONE]\n\n"
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(body))
+        val streamed = model().completeStreaming("s", user, emptyList()) {}
+        assertEquals(listOf(Part.Text("先好")), streamed.parts)
+        assertEquals(StopReason.EndTurn, streamed.stopReason)
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(body))
+        val whole = model().complete("s", user, emptyList())
+        assertEquals(listOf(Part.Text("先好")), whole.parts)
+    }
+
+    /** A stream made only of empty events still counts as an empty reply, not as a success. */
+    @Test fun streamOfOnlyEmptyEventsIsStillAnEmptyReply() = runTest {
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody("data:\n\ndata: \n\ndata: [DONE]\n\n"))
+        val e = runCatching { model().completeStreaming("s", user, emptyList()) {} }.exceptionOrNull()
+        assertTrue(e is ModelError.BadResponse)
     }
 
     /** 没有参数的工具,有的适配器给 `""`:当成 `{}`,免得调用方按 JSON 解析失败。 */
@@ -145,12 +317,27 @@ class OpenAiCompatModelTest {
         assertTrue(errorFor(MockResponse().setResponseCode(403).setBody("""{"error":{"code":"insufficient_quota"}}""")) is ModelError.QuotaExceeded)
         val rl = errorFor(MockResponse().setResponseCode(429).setHeader("retry-after", "2")) as ModelError.RateLimited
         assertEquals(2000L, rl.retryAfterMs)
+        val rlBody = errorFor(MockResponse().setResponseCode(429).setBody("""{"error":{"message":"Rate limit reached. Please try again in 15s."}}""")) as ModelError.RateLimited
+        assertEquals(15000L, rlBody.retryAfterMs)
         assertTrue(errorFor(MockResponse().setResponseCode(429).setBody("""{"error":{"message":"Rate limit reached, limit: 60"}}""")) is ModelError.RateLimited)
         // 这个模型额度为零(Gemini 的 OpenAI 兼容入口回数组):换模型才行
         val zero = errorFor(MockResponse().setResponseCode(429).setBody("""[{"error":{"code":429,"message":"Quota exceeded for metric: free_tier_requests, limit: 0","status":"RESOURCE_EXHAUSTED"}}]"""))
         assertTrue(zero is ModelError.ModelNotAvailable)
         assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("context_length_exceeded")) is ModelError.ContextTooLong)
         assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("exceeds the maximum context")) is ModelError.ContextTooLong)
+        // 本机跑的服务说超出上下文的原话(第二句是它不能切分的请求):说上下文的大小、长度,不说 context_length
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"error":{"code":400,"message":"request (25123 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":25123,"n_ctx":16384}}""")) is ModelError.ContextTooLong)
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"error":{"code":400,"message":"input (25123 tokens) is larger than the max context size (16384 tokens). skipping","type":"exceed_context_size_error","n_prompt_tokens":25123,"n_ctx":16384}}""")) is ModelError.ContextTooLong)
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"object":"error","message":"The input (25123 tokens) is longer than the model's context length (16384 tokens).","type":"BadRequestError","param":null,"code":400}""")) is ModelError.ContextTooLong)
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Your input exceeds the context window of this model. Please adjust your input and try again."}}""")) is ModelError.ContextTooLong)
+        // 带图的请求在服务端展开成图片 token 后才超:说的是模型长度
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"The decoder prompt (length 25123) is longer than the maximum model length of 16384. Make sure that `max_model_len` is no smaller than the number of text tokens plus multimodal tokens. For image inputs, the number of image tokens depends on the number of images, and possibly their aspect ratios as well.","type":"BadRequestError","param":null,"code":400}}""")) is ModelError.ContextTooLong)
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"error":"Trying to keep the first 15857 tokens when context the overflows. However, the model is loaded with context length of only 4096 tokens, which is not enough. Try to load the model with a larger context length, or provide a shorter input. Error Data: n/a, Additional Data: n/a"}""")) is ModelError.ContextTooLong)
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"error":"The number of tokens to keep from the initial prompt is greater than the context length. Try to load the model with a larger context length, or provide a shorter input. Error Data: n/a, Additional Data: n/a"}""")) is ModelError.ContextTooLong)
+        // 提到 context、说的却不是超长:照旧;报错里回显了请求里的「context window」也不算
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Invalid value for 'context': expected a string"}}""")) is ModelError.Server)
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Invalid type for 'messages[1].content': expected a string","input":"how big is your context window?"}}""")) is ModelError.Server)
+        assertTrue(errorFor(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Invalid 'tools[3].function.name': string too long. Expected a string with maximum length 64, but got a string with length 67 instead."}}""")) is ModelError.Server)
         assertEquals("m", (errorFor(MockResponse().setResponseCode(404)) as ModelError.ModelNotFound).model)
         // 网关回的 404 不一定是模型名不对:带上它 JSON 里的原话;HTML 页不当原话
         val gateway = errorFor(MockResponse().setResponseCode(404).setBody("""{"error":{"type":"not_found_error","message":"none of group/rpa's models is ready"}}""")) as ModelError.ModelNotFound
@@ -341,6 +528,52 @@ class OpenAiCompatModelTest {
         assertEquals(first.subList(1, 3), second.subList(1, 3))
     }
 
+    // 没有 uncached 消息时请求逐字不变(锁住加 uncached 之前的请求形状),显式、隐式缓存都看
+    @Test fun requestShapeWithoutUncachedIsUnchanged() = runTest {
+        val history = listOf(
+            Message(Role.User, listOf(Part.Text("goal")), Author.User),
+            Message(Role.Assistant, listOf(Part.Text("ok"), Part.ToolCall("t1", "a", "{}")), Author.Mika),
+            Message(Role.Tool, listOf(Part.ToolResult("t1", "r1", false)), Author.Mika),
+            Message(Role.User, listOf(Part.Text("state 1")), Author.Mika),
+            Message(Role.Assistant, listOf(Part.Text("done")), Author.Mika),
+        )
+        val tools = listOf(ToolSpec("a", "d", """{"type":"object"}"""), ToolSpec("b", "d", """{"type":"object"}"""))
+        val explicit = OpenAiCompatModel(server.url("/v1").toString().trimEnd('/'), "k", "m",
+            Capabilities(true, true, 32000, false, promptCaching = PromptCaching.Explicit), OkHttpClient())
+        server.enqueue(ok("""{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"""))
+        explicit.complete("SYS", history, tools)
+        val rawExplicit = server.takeRequest().body.readUtf8()
+        server.enqueue(ok("""{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"""))
+        model().complete("SYS", history, tools)
+        val rawImplicit = server.takeRequest().body.readUtf8()
+        assertEquals(GOLDEN_OPENAI_EXPLICIT, rawExplicit)
+        assertEquals(GOLDEN_OPENAI_IMPLICIT, rawImplicit)
+    }
+
+    // 末尾的 uncached 消息不带移动标记:标记落在它前面最后一条能标的消息上,uncached 那条原样发
+    @Test fun explicitCachingSkipsTrailingUncachedMessages() = runTest {
+        val m = OpenAiCompatModel(server.url("/v1").toString().trimEnd('/'), "k", "m",
+            Capabilities(true, true, 32000, false, promptCaching = PromptCaching.Explicit), OkHttpClient())
+        val history = listOf(
+            Message(Role.User, listOf(Part.Text("任务")), Author.User),
+            Message(Role.Assistant, listOf(Part.ToolCall("c1", "a", "{}")), Author.Mika),
+            Message(Role.Tool, listOf(Part.ToolResult("c1", "屏幕", false)), Author.Mika),
+        )
+        val notes = listOf(
+            Message(Role.User, listOf(Part.Text("board v1")), Author.Mika, uncached = true),
+            Message(Role.User, listOf(Part.Text("memory")), Author.Mika, uncached = true),
+        )
+        server.enqueue(ok("""{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"""))
+        m.complete("SYS", history + notes, emptyList())
+        val sent = body()["messages"]!!.jsonArray.map { it.jsonObject }
+        val marks = sent.mapIndexedNotNull { i, msg ->
+            (msg["content"] as? JsonArray)?.takeIf { c -> c.any { "cache_control" in it.jsonObject } }?.let { i }
+        }
+        assertEquals(listOf(0, 3), marks)
+        assertEquals("tool", sent[3]["role"]!!.jsonPrimitive.content)
+        assertEquals(listOf("board v1", "memory"), sent.drop(4).map { it["content"]!!.jsonPrimitive.content })
+    }
+
     @Test fun implicitCachingSendsNoMarks() = runTest {
         server.enqueue(ok("""{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"""))
         model().complete("SYS", user, emptyList())
@@ -369,5 +602,12 @@ class OpenAiCompatModelTest {
         assertEquals(InterruptedHistory.PARTIAL, msgs[2]["content"]!!.jsonPrimitive.content)
         assertEquals(InterruptedHistory.STEER, msgs[3]["content"]!!.jsonPrimitive.content)
         assertEquals(InterruptedHistory.RUNTIME, msgs[4]["content"]!!.jsonPrimitive.content)
+    }
+
+    private companion object {
+        const val GOLDEN_OPENAI_EXPLICIT =
+            """{"model":"m","messages":[{"role":"system","content":[{"type":"text","text":"SYS","cache_control":{"type":"ephemeral"}}]},{"role":"user","content":"goal"},{"role":"assistant","content":"ok","tool_calls":[{"id":"t1","type":"function","function":{"name":"a","arguments":"{}"}}]},{"role":"tool","tool_call_id":"t1","content":"r1"},{"role":"user","content":[{"type":"text","text":"state 1","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":"done"}],"tools":[{"type":"function","function":{"name":"a","description":"d","parameters":{"type":"object"}}},{"type":"function","function":{"name":"b","description":"d","parameters":{"type":"object"}}}],"stream":false}"""
+        const val GOLDEN_OPENAI_IMPLICIT =
+            """{"model":"m","messages":[{"role":"system","content":"SYS"},{"role":"user","content":"goal"},{"role":"assistant","content":"ok","tool_calls":[{"id":"t1","type":"function","function":{"name":"a","arguments":"{}"}}]},{"role":"tool","tool_call_id":"t1","content":"r1"},{"role":"user","content":"state 1"},{"role":"assistant","content":"done"}],"tools":[{"type":"function","function":{"name":"a","description":"d","parameters":{"type":"object"}}},{"type":"function","function":{"name":"b","description":"d","parameters":{"type":"object"}}}],"stream":false}"""
     }
 }

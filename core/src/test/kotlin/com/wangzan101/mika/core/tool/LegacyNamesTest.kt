@@ -2,22 +2,23 @@ package com.wangzan101.mika.core.tool
 
 import com.wangzan101.mika.core.assembly.knownTools
 import com.wangzan101.mika.core.assembly.legacyNames
+import com.wangzan101.mika.core.assembly.recordedTools
 import com.wangzan101.mika.core.assembly.toolDispatcher
 import com.wangzan101.mika.core.cap.web.FakeWebPort
-import com.wangzan101.mika.core.knowledge.GuideCatalog
-import com.wangzan101.mika.core.memory.MemoryContext
-import com.wangzan101.mika.core.memory.MemoryItem
-import com.wangzan101.mika.core.memory.MemoryKind
-import com.wangzan101.mika.core.memory.MemorySource
-import com.wangzan101.mika.core.memory.MemoryStatus
+import com.wangzan101.mika.core.learn.knowledge.GuideCatalog
+import com.wangzan101.mika.core.learn.memory.MemoryContext
+import com.wangzan101.mika.core.learn.memory.MemoryItem
+import com.wangzan101.mika.core.learn.memory.MemoryKind
+import com.wangzan101.mika.core.learn.memory.MemorySource
+import com.wangzan101.mika.core.learn.memory.MemoryStatus
 import com.wangzan101.mika.core.model.Part
-import com.wangzan101.mika.core.replay.Anchors
-import com.wangzan101.mika.core.replay.Route
-import com.wangzan101.mika.core.replay.RouteStep
-import com.wangzan101.mika.core.replay.withCurrentToolNames
-import com.wangzan101.mika.core.skills.InMemoryPersonalSkills
-import com.wangzan101.mika.core.skills.PersonalSkill
-import com.wangzan101.mika.core.skills.SkillStatus
+import com.wangzan101.mika.core.learn.replay.Anchors
+import com.wangzan101.mika.core.learn.replay.Route
+import com.wangzan101.mika.core.learn.replay.RouteStep
+import com.wangzan101.mika.core.learn.replay.withCurrentToolNames
+import com.wangzan101.mika.core.learn.skills.InMemoryPersonalSkills
+import com.wangzan101.mika.core.learn.skills.PersonalSkill
+import com.wangzan101.mika.core.learn.skills.SkillStatus
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -27,6 +28,15 @@ import org.junit.Test
 
 /** 改名前的东西读进来时按旧名对照表换成现在的名字;调用旧名只提示,不替模型执行。 */
 class LegacyNamesTest {
+    @Test fun oldFolderToolsResolveInSkillsAndRunRecords() {
+        val legacy = legacyNames()
+        val records = recordedTools()
+        for (old in listOf("list_folder_files", "list_device_directory_hints")) {
+            assertEquals("用 `list_device_files` 查看目录", legacy.rewrite("用 `$old` 查看目录"))
+            assertEquals(Verb.ListDeviceFiles, records.verb(old))
+        }
+    }
+
     @Test fun unknownLegacyCallNamesTheReplacementAndDoesNothing() = runTest {
         val screen = FakeScreen()
         val d = toolDispatcher(screen, web = FakeWebPort())

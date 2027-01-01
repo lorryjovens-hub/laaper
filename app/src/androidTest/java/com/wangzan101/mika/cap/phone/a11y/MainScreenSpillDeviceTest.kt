@@ -1,5 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
+import android.content.Intent
+import android.os.SystemClock
 import android.view.Display
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -7,7 +9,8 @@ import com.wangzan101.mika.cap.phone.a11y.DeviceSupport.SETTINGS
 import com.wangzan101.mika.cap.phone.a11y.DeviceSupport.TEST_PACKAGE
 import com.wangzan101.mika.cap.phone.a11y.DeviceSupport.pollUntil
 import com.wangzan101.mika.cap.phone.a11y.DeviceSupport.sh
-import com.wangzan101.mika.core.uistate.ActionResult
+import com.wangzan101.mika.cap.phone.shell.MainScreenWatch
+import com.wangzan101.mika.core.screen.uistate.ActionResult
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -34,7 +37,7 @@ class MainScreenSpillDeviceTest {
             ctx.getSystemService(android.hardware.display.DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(it)
         }
         val shell = DeviceSupport.shell()
-        val d = com.wangzan101.mika.cap.phone.display.AgentDisplay(shell, m.widthPixels, m.heightPixels, m.densityDpi)
+        val d = com.wangzan101.mika.cap.phone.display.AgentDisplay(shell, m.widthPixels, m.heightPixels, m.densityDpi, InstrumentationRegistry.getInstrumentation().targetContext.getSystemService(android.hardware.display.DisplayManager::class.java))
         DeviceSupport.Agent(d, AndroidScreen(DeviceSupport.service(), shell, DeviceSupport.ready(d)))
     }
     private val screen get() = agent.screen
@@ -58,7 +61,7 @@ class MainScreenSpillDeviceTest {
             sh("dumpsys activity recents").lines().any { val l = it.trim(); l.startsWith("* Recent") && " A=" in l && l.substringAfter(" A=").substringAfter(':').startsWith(target) })
     }
 
-    private suspend fun spillPage(): com.wangzan101.mika.core.uistate.ScreenSnapshot {
+    private suspend fun spillPage(): com.wangzan101.mika.core.screen.uistate.ScreenSnapshot {
         screen.ensureDisplay()
         sh("am start --display ${agent.display.displayId} -n $TEST_PACKAGE/${SpillTestActivity::class.java.name} --es ${SpillTestActivity.EXTRA_TARGET} $target")
         val s = pollUntil(5_000) { runBlocking { screen.snapshot() }.takeIf { it.elements.any { e -> e.name == "open elsewhere" } } }
@@ -118,7 +121,7 @@ class MainScreenSpillDeviceTest {
                 .filter { it.clickable && it.name == label }
             val option = nodes.getOrNull(pick.toInt())
             assertNotNull("no option $pick: ${nodes.map { it.name }}", option)
-            sh("input tap ${option!!.centerX} ${option.centerY}")
+            assertTrue("option is under Mika's own window", DeviceSupport.tapAsUser(Display.DEFAULT_DISPLAY, option!!.centerX, option.centerY))
         }
         val settled = screen.awaitUserPick()
         // 选出来的要用户亲手处理:这时测试当用户点了继续
@@ -133,5 +136,55 @@ class MainScreenSpillDeviceTest {
             assertEquals(target, shell.packageOfTask(top))
         }
         assertEquals("main screen top did not come back", mainBefore, pollUntil(3_000) { shell.topTaskId(Display.DEFAULT_DISPLAY).takeIf { it == mainBefore } })
+    }
+
+    /** 真实任务栈里先回桌面、再打开 App：即使没有语义点击，这条用户导航也不能判成 Agent 外溢。 */
+    @Test
+    fun returningHomeBeforeOpeningAnAppIsUserNavigation() = runBlocking<Unit> {
+        noTaskYet()
+        val pm = InstrumentationRegistry.getInstrumentation().targetContext.packageManager
+        val homeApps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
+            .map { it.activityInfo.packageName }.toSet()
+        assertTrue("no home handler", homeApps.isNotEmpty())
+        val ownPackage = InstrumentationRegistry.getInstrumentation().targetContext.packageName
+        sh("am start --display 0 -n $ownPackage/com.wangzan101.mika.ui.MainActivity")
+        assertNotNull("Mika did not come to the main screen", pollUntil(3_000) {
+            shell.topTaskId(Display.DEFAULT_DISPLAY).takeIf { shell.packageOfTask(it) == ownPackage }
+        })
+        val topBefore = shell.topTaskId(Display.DEFAULT_DISPLAY)
+        val since = SystemClock.uptimeMillis()
+        shell.watchMainScreen(6_000)
+        sh("am start --display 0 -a ${Intent.ACTION_MAIN} -c ${Intent.CATEGORY_HOME}")
+        assertNotNull("home did not come to the front", pollUntil(3_000) {
+            shell.topTaskId(Display.DEFAULT_DISPLAY).takeIf { shell.packageOfTask(it) in homeApps }
+        })
+        val launch = pm.getLaunchIntentForPackage(target)
+        assertNotNull("no launcher activity for $target", launch)
+        sh("am start --display 0 -n ${launch!!.component!!.flattenToShortString()}")
+        assertNotNull("target did not come to the front", pollUntil(3_000) {
+            shell.topTaskId(Display.DEFAULT_DISPLAY).takeIf { shell.packageOfTask(it) == target }
+        })
+
+        val arrivals = arrivalsSince(since)
+        assertTrue("home navigation was not recorded", arrivals.any { it.packageName in homeApps })
+        val verdicts = MainScreenSpill.decide(arrivals, since, 6_000, topBefore,
+            homeApps + InstrumentationRegistry.getInstrumentation().targetContext.packageName, emptyList(), homeApps)
+        assertTrue("user-opened app was judged an agent spill: $verdicts", verdicts.none { it.arrival.packageName == target })
+    }
+
+    private fun arrivalsSince(since: Long): List<MainScreenSpill.Arrival> {
+        val b = shell.mainArrivals(since)
+        assertNotNull("no main-screen arrivals", b)
+        val tasks = b!!.getIntArray(MainScreenWatch.KEY_TASK)!!
+        val packages = b.getStringArray(MainScreenWatch.KEY_PACKAGE)!!
+        val users = b.getIntArray(MainScreenWatch.KEY_USER)!!
+        val at = b.getLongArray(MainScreenWatch.KEY_AT)!!
+        val from = b.getIntArray(MainScreenWatch.KEY_FROM)!!
+        val same = b.getBooleanArray(MainScreenWatch.KEY_SAME_TASK)!!
+        val standard = b.getBooleanArray(MainScreenWatch.KEY_STANDARD)!!
+        val now = b.getIntArray(MainScreenWatch.KEY_NOW)!!
+        return tasks.indices.map { i ->
+            MainScreenSpill.Arrival(tasks[i], packages[i], users[i], at[i], from[i], same[i], standard[i], now[i])
+        }
     }
 }

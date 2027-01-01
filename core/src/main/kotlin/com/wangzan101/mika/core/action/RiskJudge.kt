@@ -1,9 +1,10 @@
 package com.wangzan101.mika.core.action
 
-import com.wangzan101.mika.core.risk.IrrevAction
-import com.wangzan101.mika.core.gate.Irreversible
-import com.wangzan101.mika.core.uistate.ScreenSnapshot
-import com.wangzan101.mika.core.uistate.UiElement
+import com.wangzan101.mika.core.safety.gate.IrrevAction
+import com.wangzan101.mika.core.safety.gate.Irreversible
+import com.wangzan101.mika.core.safety.gate.IrreversibleDetector
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.UiElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -17,16 +18,13 @@ fun interface RiskJudge {
     fun assess(verb: Verb?, hit: Irreversible?, screen: () -> ScreenSnapshot?): Risk
 }
 
-/** 按现有的不可逆判定和读屏信号分级;花不花钱按动作类别和屏上的金额认,不按 App。 */
+/** 按现有的不可逆判定和读屏信号分级;花不花钱按动作类别和屏上的应付金额认,不按 App。 */
 object ClassifiedRisk : RiskJudge {
     /** 改界面上东西的动作;其余写操作(返回、滑动、打开 App、打开网址)只是在界面间移动。 */
     private val CHANGE_VERBS = setOf(Verb.Tap, Verb.TypeText, Verb.ClearText, Verb.PressKey, Verb.Upload, Verb.Interact)
 
     /** 这个动作会改界面上的东西(不只是在界面间移动);不可逆、对外的动作也都是这几种动作做出来的。 */
     fun changesState(verb: Verb?): Boolean = verb in CHANGE_VERBS
-
-    /** 屏上带币种(¥、元、$)的金额:这时提交、删除一类的动作按花钱算(结算页上的「确认」「去支付」);发消息不花钱,不算。 */
-    private val AMOUNT = Regex("[¥￥$＄]\\s*\\d|\\d+(\\.\\d+)?\\s*元")
 
     override fun assess(verb: Verb?, hit: Irreversible?, screen: () -> ScreenSnapshot?): Risk {
         val level = when (hit?.action) {
@@ -36,8 +34,14 @@ object ClassifiedRisk : RiskJudge {
             IrrevAction.other -> ActionRisk.Unknown
         }
         if (hit == null) return Risk(level)
-        val payment = hit.action == IrrevAction.pay || hit.action == IrrevAction.order ||
-            hit.action != IrrevAction.send && screen()?.elements?.any { !it.editable && AMOUNT.containsMatchIn(it.name) } == true
+        // 只有真把钱付出去的才算付款:付款类(支付、转账、充值、红包)和下单类(下单、提交订单、结账)始终算;
+        // 看不清的确认要这一屏上有应付金额(合计、付款面板)才算;发送、提交(含免费的预约报名、取消订单、退款)、
+        // 删除(含从购物车删一件)从不花钱,不算。
+        val payment = when (hit.action) {
+            IrrevAction.pay, IrrevAction.order -> true
+            IrrevAction.send, IrrevAction.submit, IrrevAction.delete -> false
+            IrrevAction.other -> screen()?.let(IrreversibleDetector::hasPayableAmount) == true
+        }
         return Risk(level, payment)
     }
 

@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.agent
 
+import com.wangzan101.mika.core.model.TokenEstimate
 import com.wangzan101.mika.core.assembly.toolDispatcher
 import com.wangzan101.mika.core.cap.sandbox.CommandResult
 import com.wangzan101.mika.core.cap.sandbox.FakeSandbox
@@ -14,7 +15,7 @@ import com.wangzan101.mika.core.model.ResponsesModel
 import com.wangzan101.mika.core.testing.Screen
 import com.wangzan101.mika.core.testing.ScriptedScreen
 import com.wangzan101.mika.core.testing.label
-import com.wangzan101.mika.core.uistate.ScreenPort
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -87,7 +88,7 @@ class PrefixStabilityAdaptersTest {
         )
         override val keys = setOf("instructions", "tools", "input")
         override val replay = "ENC"
-        override val compactions = listOf(12, 21, 30)
+        override val compactions = listOf(9, 18, 27)
         override fun zone0(body: JsonObject) = body["instructions"].toString() + body["tools"]
         override fun messages(body: JsonObject) = body["input"]!!.jsonArray.map { it.toString() }
         override fun tools(body: JsonObject) = body["tools"]!!.jsonArray.map { it.toString() to it.jsonObject.str("name")!! }
@@ -114,7 +115,7 @@ class PrefixStabilityAdaptersTest {
             AnthropicModel(url, "k", "m", Capabilities(true, vision, contextTokens, true), OkHttpClient(), reasoningEffort = "medium")
         override val keys = setOf("system", "tools", "messages")
         override val replay = "SIG"
-        override val compactions = listOf(12, 21, 30)
+        override val compactions = listOf(9, 18, 27)
         override fun zone0(body: JsonObject) = strip(body["system"]!!).toString() + strip(body["tools"]!!)
         override fun messages(body: JsonObject) = body["messages"]!!.jsonArray.map { strip(it).toString() }
         override fun tools(body: JsonObject) = body["tools"]!!.jsonArray.map { strip(it).toString() to it.jsonObject.str("name")!! }
@@ -135,7 +136,7 @@ class PrefixStabilityAdaptersTest {
         override val replay = "TS"
         // 请求字节比另外三种略少,离触发点只差一点:提示词或工具说明长短一变,越过触发点的那一步就可能和另外三种差一步
         // (曾经是 13、24);现在和另外三种同一步越过
-        override val compactions = listOf(12, 21, 30)
+        override val compactions = listOf(10, 18, 27)
         override fun zone0(body: JsonObject) = body["systemInstruction"].toString() + body["tools"]
         override fun messages(body: JsonObject) = body["contents"]!!.jsonArray.map { it.toString() }
         override fun tools(body: JsonObject) = body["tools"]!!.jsonArray.flatMap { t ->
@@ -157,7 +158,8 @@ class PrefixStabilityAdaptersTest {
         )
         override val keys = setOf("messages", "tools")
         override val replay = null
-        override val compactions = listOf(12, 21, 30)
+        // 系统提示词和工具说明都算进估算的上下文:80K 窗口下第一次压缩正好卡在第 9、10 步之间,提示词长短差一百来个字节就会挪一步
+        override val compactions = listOf(9, 18, 27)
         override fun zone0(body: JsonObject) = strip(body["messages"]!!.jsonArray.first()).toString() + body["tools"]
         override fun messages(body: JsonObject) = body["messages"]!!.jsonArray.drop(1).map { plain(strip(it).jsonObject).toString() }
         override fun tools(body: JsonObject) =
@@ -229,7 +231,7 @@ class PrefixStabilityAdaptersTest {
     }
 
     private val entries = setOf(
-        "phone_launch_app", "phone_list_apps", "phone_set_alarm", "phone_set_timer", "phone_add_calendar_event", "web_navigate", "web_read_page", "run_command",
+        "phone_system_command", "phone_launch_app", "phone_list_apps", "phone_set_alarm", "phone_set_timer", "phone_add_calendar_event", "phone_calendar_bulk_insert", "web_navigate", "web_read_page", "run_command",
     )
     private val markers = listOf(
         HistoryPruner.OMITTED, HistoryPruner.OMITTED_READ, HistoryPruner.olderImage(0).substringBefore(";"), HistoryPruner.OMITTED_IMAGE, ContextCompressor.HEADER,
@@ -329,8 +331,9 @@ class PrefixStabilityAdaptersTest {
     private companion object {
         const val STEPS = 30
         val STEP = Regex("Step: (\\d+) of at most")
-        val ELEMENTS = Regex("""elements\\*":\[\{""")
-        val REF = Regex("""ref\\*":\\*"([^"\\]+)""")
+        // 元素给模型时压成表([ScreenElementTable]),编号是每行第一列
+        val ELEMENTS = Regex("""elementTables\\*":\[\{""")
+        val REF = Regex("""rows\\*":\[\[\\*"([^"\\]+)""")
         val SNAPSHOT = Regex("""snapshotId\\*":\\*"([^"\\]+)""")
         val CACHE_MARK = Regex("\"cache_control\"")
     }

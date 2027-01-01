@@ -1,29 +1,31 @@
 package com.wangzan101.mika.core.agent
 
-import com.wangzan101.mika.core.memory.MemoryItem
-import com.wangzan101.mika.core.memory.MemoryPersistence
-import com.wangzan101.mika.core.memory.MemoryStore
-import com.wangzan101.mika.core.memory.UserUtterances
+import com.wangzan101.mika.core.safety.guard.GuardCode
+import com.wangzan101.mika.core.learn.memory.MemoryItem
+import com.wangzan101.mika.core.learn.memory.MemoryPersistence
+import com.wangzan101.mika.core.learn.memory.MemoryStore
+import com.wangzan101.mika.core.learn.memory.UserUtterances
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.cap.sandbox.FakeSandbox
 import com.wangzan101.mika.core.cap.sandbox.SandboxStatus
-import com.wangzan101.mika.core.uistate.ActionResult
-import com.wangzan101.mika.core.uistate.ScreenCheck
-import com.wangzan101.mika.core.uistate.ScreenDiagnosis
-import com.wangzan101.mika.core.uistate.ScreenPort
-import com.wangzan101.mika.core.uistate.ScreenState
-import com.wangzan101.mika.core.uistate.Verification
+import com.wangzan101.mika.core.screen.uistate.ActionResult
+import com.wangzan101.mika.core.screen.uistate.ScreenCheck
+import com.wangzan101.mika.core.screen.uistate.ScreenDiagnosis
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
+import com.wangzan101.mika.core.screen.uistate.ScreenState
+import com.wangzan101.mika.core.screen.uistate.Verification
 import com.wangzan101.mika.core.testing.PromptSurface
+import com.wangzan101.mika.core.prompt.Feedback
 import com.wangzan101.mika.core.tool.FakeScreen
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.tool.execute
 import com.wangzan101.mika.core.cap.web.FakeWebPort
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
-import com.wangzan101.mika.core.guard.GuardVerdict
-import com.wangzan101.mika.core.guard.Severity
+import com.wangzan101.mika.core.safety.guard.GuardVerdict
+import com.wangzan101.mika.core.safety.guard.Severity
 import com.wangzan101.mika.core.tool.Verb
 import com.wangzan101.mika.core.assembly.toolDispatcher
 
@@ -93,6 +95,7 @@ internal object PromptSurfaceFeedback {
             "blank no window" to ScreenCheck(ScreenState.BLANK, null, false, cause = ScreenDiagnosis.NO_WINDOW),
             "loading" to ScreenCheck(ScreenState.LOADING, "com.x", false),
             "protected" to ScreenCheck(ScreenState.PROTECTED, "com.x", false),
+            "capture unavailable" to ScreenCheck(ScreenState.CAPTURE_UNAVAILABLE, "com.x", true, takeoverReason = ScreenDiagnosis.DISPLAY_CAPTURE),
             "needs human" to ScreenCheck(ScreenState.NEEDS_HUMAN, "com.x", true, takeoverReason = "login"),
             "unsupported browser" to ScreenCheck(ScreenState.NORMAL, "com.x", false, takeoverReason = ScreenDiagnosis.UNSUPPORTED_BROWSER),
         )) add("phone_diagnose $label", toolDispatcher(Checked(c)), "phone_diagnose")
@@ -127,15 +130,15 @@ internal object PromptSurfaceFeedback {
         }, clock = { 1L }, ids = { "m" })
         val withMem = toolDispatcher(FakeScreen(), memory = mem, utterances = UserUtterances().apply { add("帮我看看订单") })
         add("memory quote not from user", withMem, "memory_save", """{"kind":"fact","content":"x","quote":"别的话"}""")
-        val withSkills = toolDispatcher(FakeScreen(), skills = com.wangzan101.mika.core.knowledge.GuideCatalog.loadBundled(), utterances = UserUtterances().apply { add("帮我建一个技能") },
-            personalSkills = com.wangzan101.mika.core.skills.InMemoryPersonalSkills())
+        val withSkills = toolDispatcher(FakeScreen(), skills = com.wangzan101.mika.core.learn.knowledge.GuideCatalog.loadBundled(), utterances = UserUtterances().apply { add("帮我建一个技能") },
+            personalSkills = com.wangzan101.mika.core.learn.skills.InMemoryPersonalSkills())
         add("skill save missing section", withSkills, "skill_save",
             """{"markdown":"---\nname: order-coffee\ndisplay: 点咖啡\ndescription: 点咖啡时用\n---\n## 入口\n打开 App","quote":"帮我建一个技能"}""")
 
         val withHistory = toolDispatcher(FakeScreen(), runSpec = com.wangzan101.mika.core.run.RunSpec(com.wangzan101.mika.core.run.RunId("t"), "t", "thread",
-            priorTurns = listOf(Turn("之前", "好", "succeeded", runId = "r1"))), runRecords = object : com.wangzan101.mika.core.record.RunRecords {
-                override suspend fun summary(runId: String): com.wangzan101.mika.core.record.RunSummary? = null
-                override suspend fun events(runId: String) = emptyList<com.wangzan101.mika.core.record.RunEvent>()
+            priorTurns = listOf(Turn("之前", "好", "succeeded", runId = "r1"))), runRecords = object : com.wangzan101.mika.core.run.record.RunRecords {
+                override suspend fun summary(runId: String): com.wangzan101.mika.core.run.record.RunSummary? = null
+                override suspend fun events(runId: String) = emptyList<com.wangzan101.mika.core.run.record.RunEvent>()
             })
         add("history turn not found", withHistory, "history_read", """{"turn":5}""")
         add("history not recorded", withHistory, "history_read", """{"turn":1}""")
@@ -158,18 +161,18 @@ internal object PromptSurfaceFeedback {
         }
         val empty = TurnPolicy.afterEmpty(already = false, truncated = false)!!
         val truncated = TurnPolicy.afterEmpty(already = false, truncated = true)!!
-        val unconfirmed = TurnPolicy.unconfirmed(listOf("¥89", "「已发送」"))
         val language = TurnPolicy.language(ReplyLanguage.Mismatch(ReplyLanguage.CHINESE, ReplyLanguage.Family("Latin script")))
         val leaked = TurnPolicy.leakedToolCall("ask_user")
         val progress = TurnPolicy.beforeStep(TurnSnapshot(11, 20))!!
         val final = TurnPolicy.finalTurn()
-        val stuck = GuardVerdict("no_progress", Severity.Warn, JsonObject(emptyMap()))
+        val completed = TurnPolicy.closeout(Closeout.Completed)
+        val noNewData = TurnPolicy.closeout(Closeout.NoNewData, RunProgress.Task("已收集", 12, null, "2026-10-31"))
+        val stuck = GuardVerdict(GuardCode.NoProgress, Severity.Warn, JsonObject(emptyMap()))
         val giveUp = StuckAdvice.next(StuckState(warnings = 1), StuckInput(listOf(stuck), null, null)).second!!
         val typedAgain = StuckAdvice.next(StuckState(typed = mapOf("null\u0000外卖" to 2)), StuckInput(listOf(stuck), "外卖", null)).second!!
         val items = listOf(
             "empty_reply" to empty.text,
             "truncated_reply" to truncated.text,
-            "unconfirmed_nudge" to unconfirmed.text,
             "language_nudge" to language.text,
             "leaked_call_nudge" to leaked.text,
             "answer_or_failure" to ANSWER_OR_FAILURE,
@@ -177,17 +180,19 @@ internal object PromptSurfaceFeedback {
             "repeated_input_advice" to typedAgain,
             "progress_check" to progress.text,
             "final_turn" to final.text,
+            "completed_closeout" to completed.text,
+            "no_new_data_closeout" to noNewData.text,
             "screenshot_note" to NoticePolicy.imageNote(Verb.Screenshot, offScreen = false),
             "file_image_note" to NoticePolicy.imageNote(Verb.ReadFile, offScreen = true),
             "action_frame_note" to NoticePolicy.imageNote(Verb.Tap, offScreen = false),
             "batch_view_note" to fileCall("AgentLoopKt", "batchViewNote", ""),
             "recalled_note" to NoticePolicy.imageNote(Verb.ViewPastScreens, offScreen = false),
             "nudge_source" to empty.source,
-            "unconfirmed_source" to unconfirmed.source,
             "language_source" to language.source,
             "leaked_call_source" to leaked.source,
             "progress_source" to progress.source,
             "final_source" to final.source,
+            "closeout_source" to completed.source,
             "replay_source" to fileCall("RouteReplayKt", "getREPLAY_SOURCE"),
             "approved_step_first" to AgentLoop.APPROVED_STEP_FIRST,
             "replay_screen_header" to fileCall("RouteReplayKt", "getREPLAY_SCREEN_HEADER"),
@@ -199,6 +204,7 @@ internal object PromptSurfaceFeedback {
             "no_handback_note" to UserExchange.NO_HANDBACK_NOTE,
             "user_finished_note" to AgentLoop.USER_FINISHED_NOTE,
             "user_finished_prompt" to UserExchange.USER_FINISHED_PROMPT,
+            "loop.repeating_items" to Feedback.format("loop.repeating_items", "count" to EachLoopDetector.REPEATS),
         )
         return PromptSurface.entries(items + loopResults())
     }

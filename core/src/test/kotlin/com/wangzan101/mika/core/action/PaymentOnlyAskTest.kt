@@ -4,7 +4,7 @@ import com.wangzan101.mika.core.agent.AgentLoop
 import com.wangzan101.mika.core.agent.FakeModel
 import com.wangzan101.mika.core.agent.SpeedFlags
 import com.wangzan101.mika.core.agent.TaskState
-import com.wangzan101.mika.core.gate.ConfirmationGate
+import com.wangzan101.mika.core.safety.gate.ConfirmationGate
 import com.wangzan101.mika.core.model.ChatModel
 import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.ModelReply
@@ -12,13 +12,13 @@ import com.wangzan101.mika.core.model.ToolSpec
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
 import com.wangzan101.mika.core.model.StopReason
-import com.wangzan101.mika.core.record.RunEvent
-import com.wangzan101.mika.core.record.RunSink
-import com.wangzan101.mika.core.uistate.ActionResult
-import com.wangzan101.mika.core.uistate.ScreenPort
-import com.wangzan101.mika.core.uistate.ScreenSnapshot
-import com.wangzan101.mika.core.uistate.UiElement
-import com.wangzan101.mika.core.uistate.WebInfo
+import com.wangzan101.mika.core.run.record.RunEvent
+import com.wangzan101.mika.core.run.record.RunSink
+import com.wangzan101.mika.core.screen.uistate.ActionResult
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.UiElement
+import com.wangzan101.mika.core.screen.uistate.WebInfo
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -52,6 +52,20 @@ private val checkoutPage = listOf(
     el("@e2", "text", "合计 ¥25", listOf(0, 800, 600, 860)),
     el("@e3", "button", "提交订单", listOf(600, 900, 990, 990)),
     el("@e4", "button", "立即支付", listOf(0, 900, 590, 990)),
+)
+
+/** 普通提交页:待遇是区间金额,不是这次操作要付的钱。 */
+private val applicationPage = listOf(
+    el("@e1", "text", "示例对象", listOf(0, 0, 999, 80)),
+    el("@e2", "text", "150-200元/天", listOf(0, 200, 999, 260)),
+    el("@e3", "button", "立即沟通", listOf(600, 900, 990, 990)),
+)
+
+/** 捐赠按钮是明确的金额动作,页面是否有合计都要拦。 */
+private val donationPage = listOf(
+    el("@e1", "text", "公益项目", listOf(0, 0, 999, 80)),
+    el("@e2", "text", "150-200元", listOf(0, 200, 999, 260)),
+    el("@e3", "button", "确认捐赠", listOf(600, 900, 990, 990)),
 )
 
 private class Chat(var app: String = "com.chat", var web: WebInfo? = null, var page: List<UiElement> = chatPage()) : ScreenPort {
@@ -109,6 +123,62 @@ class PaymentOnlyAskTest {
     ) = AgentLoop(m, toolDispatcher(s), "BASE", sink = sink, confirmations = ConfirmationGate(),
         approvals = approvals, confirmTimeoutMs = timeout, flags = flags, selfPackage = self)
 
+    @Test fun storeInstallationRequiresSeparateSingleUseConsent() = runTest {
+        val page = listOf(el("@e1", "button", "Install", listOf(0, 0, 500, 120)))
+        for (choice in listOf(ConfirmChoice.Once, ConfirmChoice.Deny)) {
+            val screen = Chat(app = "com.android.vending", page = page)
+            val agent = loop(FakeModel(OBSERVE, tap("@e1"), FINISH), screen)
+            val result = async { agent.run("open an existing app") }
+            advanceUntilIdle()
+            assertTrue(screen.taps.isEmpty())
+            assertEquals(false, (agent.state.value as TaskState.WaitingConfirmation).taskWide)
+            agent.answerConfirmation(choice)
+            result.await()
+            assertEquals(if (choice == ConfirmChoice.Once) listOf("@e1") else emptyList(), screen.taps)
+        }
+        val ordinary = Chat(page = page)
+        loop(FakeModel(OBSERVE, tap("@e1"), FINISH), ordinary).run("t")
+        assertEquals(listOf("@e1"), ordinary.taps)
+    }
+
+    @Test fun storeChecksUseTheSameButtonWithStableAndRawScreenRefs() = runTest {
+        // 端口把安装编号为 @e2，模型看到的 @e2 却是详情。两个点击都必须核对各自的目标。
+        val page = listOf(el("@e2", "button", "Install", listOf(0, 0, 500, 120)),
+            el("@e3", "button", "Details", listOf(0, 150, 500, 270)))
+        for (target in listOf("@e1", "@e2")) {
+            val screen = Chat(app = "com.android.vending", page = page)
+            val model = FakeModel(OBSERVE, tools(call("phone_tap", """{"ref":"$target","snapshotId":"p1"}""")), FINISH)
+            val agent = AgentLoop(model, toolDispatcher(screen, stableRefs = true), "BASE", confirmations = ConfirmationGate())
+            val result = async { agent.run("check") }
+            advanceUntilIdle()
+            assertEquals(target == "@e1", agent.state.value is TaskState.WaitingConfirmation)
+            if (target == "@e1") {
+                assertTrue(screen.taps.isEmpty())
+                agent.answerConfirmation(ConfirmChoice.Once)
+            }
+            result.await()
+            assertEquals(listOf(if (target == "@e1") "@e2" else "@e3"), screen.taps)
+        }
+    }
+
+    @Test fun changedStorePageCannotUseEarlierConsent() = runTest {
+        for (stable in listOf(false, true)) {
+            val screen = Chat(app = "com.android.vending",
+                page = listOf(el("@e7", "button", "安装", listOf(0, 0, 500, 120))))
+            val install = if (stable) tools(call("phone_tap", """{"ref":"@e1","snapshotId":"p1"}""")) else tap("@e7")
+            val model = FakeModel(OBSERVE, install, FINISH)
+            val agent = AgentLoop(model, toolDispatcher(screen, stableRefs = stable), "BASE", confirmations = ConfirmationGate())
+            val result = async { agent.run("check") }
+            advanceUntilIdle()
+            assertTrue(agent.state.value is TaskState.WaitingConfirmation)
+            screen.page = screen.page + el("@e2", "text", "Another app", listOf(0, 120, 500, 220))
+            agent.answerConfirmation(ConfirmChoice.Once)
+            result.await()
+            assertTrue(screen.taps.isEmpty())
+            assertEquals("confirmation_mismatch", model.result(2).s("error"))
+        }
+    }
+
     @Test fun sendsWithoutAskingAndAudits() = runTest {
         val s = Chat(); val sink = Events()
         val m = FakeModel(OBSERVE, tap("@e3"), FINISH)
@@ -140,6 +210,48 @@ class PaymentOnlyAskTest {
         assertEquals(listOf("true", "required"), listOf(audit.payment.toString(), audit.decision))
     }
 
+    @Test fun salaryRangeDoesNotCauseAConfirmationLoop() = runTest {
+        val s = Chat(page = applicationPage); val sink = Events()
+        val m = FakeModel(OBSERVE, tap("@e3"), FINISH)
+        loop(m, s, sink = sink).run("t")
+        assertEquals(listOf("@e3"), s.taps)
+        assertEquals("true", m.result(2).s("ok"))
+        assertTrue(sink.all.none { it is RunEvent.Confirmation })
+    }
+
+    @Test fun browsingFinancialJobTitlesDoesNotRequirePaymentConfirmation() = runTest {
+        for (title in listOf("跨境支付产品经理", "付款专员", "转账会计", "结算会计")) {
+            val s = Chat(app = "com.example.jobs", page = applicationPage.map {
+                if (it.ref == "@e1") it.copy(name = title, role = "link") else it
+            })
+            val sink = Events()
+            val m = FakeModel(OBSERVE, tap("@e1"), FINISH)
+            loop(m, s, sink = sink).run("查看岗位详情")
+            assertEquals(title, listOf("@e1"), s.taps)
+            assertEquals("true", m.result(2).s("ok"))
+            assertTrue(sink.all.none { it is RunEvent.Confirmation })
+        }
+    }
+
+    @Test fun financialJobTitleAndSalaryDoNotTurnContactIntoPayment() = runTest {
+        val s = Chat(page = applicationPage.map {
+            if (it.ref == "@e1") it.copy(name = "跨境支付产品经理") else it
+        })
+        val m = FakeModel(OBSERVE, tap("@e3"), FINISH)
+        loop(m, s).run("t")
+        assertEquals(listOf("@e3"), s.taps)
+        assertEquals("true", m.result(2).s("ok"))
+    }
+
+    @Test fun donationStillRequiresUserTakeover() = runTest {
+        val s = Chat(page = donationPage)
+        val m = FakeModel(OBSERVE, tap("@e3"), GIVE_UP)
+        loop(m, s).run("t")
+        assertTrue(s.taps.isEmpty())
+        assertEquals("confirmation_required", m.result(2).s("error"))
+        assertTrue(m.result(2).s("message"), "hand_to_user" in m.result(2).s("message"))
+    }
+
     @Test fun payingIsHandedToTheUser() = runTest {
         val s = Chat(page = checkoutPage)
         val m = FakeModel(OBSERVE, tap("@e4"), GIVE_UP)
@@ -156,7 +268,8 @@ class PaymentOnlyAskTest {
         val l = loop(m, s)
         val run = async { l.run("t") }
         advanceUntilIdle()
-        assertTrue(l.state.value is TaskState.WaitingConfirmation)
+        // 付款的确认只能同意这一次:不给「本次任务内都允许」
+        assertEquals(false, (l.state.value as TaskState.WaitingConfirmation).taskWide)
         l.answerConfirmation(ConfirmChoice.Once)
         run.await()
         assertEquals(listOf("@e3"), s.taps)
@@ -195,12 +308,12 @@ class PaymentOnlyAskTest {
     @Test fun batchStepsSendButStopAtPayment() = runTest {
         val s = Chat()
         val send = tools(call("do_steps", """{"steps":[{"tool":"phone_tap","args":{"ref":"@e3","snapshotId":"s1"}}]}"""))
-        loop(FakeModel(OBSERVE, send, FINISH), s, flags = SpeedFlags(batchSteps = true)).run("t")
+        loop(FakeModel(OBSERVE, send, FINISH), s).run("t")
         assertEquals(listOf("@e3"), s.taps)
         val shop = Chat(page = checkoutPage)
         val order = tools(call("do_steps", """{"steps":[{"tool":"phone_tap","args":{"ref":"@e3","snapshotId":"s1"}}]}"""))
         val m = FakeModel(OBSERVE, order, GIVE_UP)
-        loop(m, shop, flags = SpeedFlags(batchSteps = true)).run("t")
+        loop(m, shop).run("t")
         assertTrue(shop.taps.isEmpty())
         assertEquals("confirmation_required", m.result(2).s("error"))
     }

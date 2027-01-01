@@ -1,7 +1,7 @@
 package com.wangzan101.mika.core.cap.phone
 
 import com.wangzan101.mika.core.model.Part
-import com.wangzan101.mika.core.observation.Untrusted
+import com.wangzan101.mika.core.screen.observation.Untrusted
 import com.wangzan101.mika.core.prompt.Prompts
 import com.wangzan101.mika.core.tool.Args
 import com.wangzan101.mika.core.tool.Risk
@@ -19,7 +19,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
-import com.wangzan101.mika.core.uistate.session
+import com.wangzan101.mika.core.screen.uistate.session
 
 /** 不截屏地按文字、资源 ID 或控件类型查询当前无障碍树,结果保留父子线索。 */
 internal object PhoneQuery : PhoneTool {
@@ -56,7 +56,15 @@ internal object PhoneCollect : PhoneTool {
         "toY" to int("Bottom of the content area, normalized 0-999 (default 950).", 0, 999),
     ), listOf("direction"))
 
-    override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution = ctx.session.textOnly { collect(a, ctx) }
+    override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution = ctx.session.textOnly {
+        val was = ctx.collecting
+        ctx.collecting = true
+        try {
+            collect(a, ctx)
+        } finally {
+            ctx.collecting = was
+        }
+    }
 
     private suspend fun collect(a: Args, ctx: ToolContext): ToolExecution {
         val direction = a.str("direction")!!
@@ -68,15 +76,23 @@ internal object PhoneCollect : PhoneTool {
         if (fromY >= toY) return failure("invalid_region")
         val sub = ctx.sub ?: return failure("actions_unavailable")
         var collected = emptyList<String>()
+        var visible = emptyList<String>()
         var app: String? = null
         var inspected = 0
         var scrolled = 0
         var noNewPages = 0
         var stopped = "page_limit"
         var finalScreen: JsonObject? = null
+        val pageTops = mutableListOf<Map<String, Set<Int>>>()   // 每屏每行文字出现的高度,用来认吸附行
+        var scrolledScreen: JsonObject? = null // 上一次滚动结果已带整屏时,这一屏直接用,不再读第二次
         for (page in 0 until pages) {
-            val read = sub.run(Part.ToolCall("${ctx.callId}.read${page + 1}", "phone_list_elements", "{}"))
-            val content = read.content
+            var content = scrolledScreen
+                ?: sub.run(Part.ToolCall("${ctx.callId}.read${page + 1}", "phone_list_elements", "{}")).content
+            scrolledScreen = null
+            // 读取期间界面在变(动画、还在加载):这一帧可能是过渡画面,再读一次;还在变就用读到的
+            if (content["screenChangedDuringRead"] == JsonPrimitive(true)) {
+                content = sub.run(Part.ToolCall("${ctx.callId}.read${page + 1}.again", "phone_list_elements", "{}")).content
+            }
             if (content["ok"] != JsonPrimitive(true)) {
                 stopped = (content["error"] as? JsonPrimitive)?.contentOrNull ?: "read_failed"
                 break
@@ -93,26 +109,40 @@ internal object PhoneCollect : PhoneTool {
                 app = currentApp
             }
             else if (app != null && currentApp != app) { stopped = "app_switched"; break }
-            val lines = pageLines(content, fromY, toY)
-            val before = collected.size
-            collected = if (direction == "down") PhoneAutomationEngine.appendPage(collected, lines)
-            else PhoneAutomationEngine.prependPage(collected, lines)
+            val entries = pageEntries(content, fromY, toY)
+            val lines = entries.map(PageLine::text)
+            pageTops += entries.groupBy(PageLine::text, PageLine::top).mapValues { it.value.toSet() }
+            val sticky = PhoneAutomationEngine.stickyLines(pageTops)
+            val before = visible.size
+            collected = if (direction == "down") PhoneAutomationEngine.appendPage(collected, lines, sticky)
+            else PhoneAutomationEngine.prependPage(collected, lines, sticky)
+            // 后一屏可能推翻吸附判断。合并仍用原始行，计数与截断只看实际返回的行。
+            visible = PhoneAutomationEngine.keepStickyOnce(collected, sticky)
             inspected++
             finalScreen = content
-            noNewPages = if (collected.size == before) noNewPages + 1 else 0
-            if (collected.size >= maxItems) { stopped = "item_limit"; break }
+            noNewPages = if (visible.size == before) noNewPages + 1 else 0
+            if (visible.size >= maxItems) { stopped = "item_limit"; break }
             if (noNewPages >= 2) { stopped = "no_new_content"; break }
             if (page == pages - 1) break
             val scroll = sub.run(Part.ToolCall("${ctx.callId}.scroll${page + 1}", "phone_scroll", buildJsonObject {
                 put("direction", direction); put("amount", 3)
             }.toString()))
-            if (scroll.content["ok"] != JsonPrimitive(true)) {
-                stopped = (scroll.content["error"] as? JsonPrimitive)?.contentOrNull ?: "scroll_failed"
+            // Some app views mark a node as scrollable but reject the accessibility scroll action.
+            // A gesture at the center of the requested content area is the equivalent manual fallback.
+            val effectiveScroll = if (scroll.content["ok"] == JsonPrimitive(true) ||
+                (scroll.content["error"] as? JsonPrimitive)?.contentOrNull != "action_failed") scroll
+            else sub.run(Part.ToolCall("${ctx.callId}.scroll${page + 1}.gesture", "phone_scroll", buildJsonObject {
+                put("direction", direction); put("amount", 3)
+                put("x", 500); put("y", (fromY + toY) / 2)
+            }.toString()))
+            if (effectiveScroll.content["ok"] != JsonPrimitive(true)) {
+                stopped = (effectiveScroll.content["error"] as? JsonPrimitive)?.contentOrNull ?: "scroll_failed"
                 break
             }
             scrolled++
+            scrolledScreen = ScrolledScreen.asRead(effectiveScroll.content)
         }
-        val output = collected.take(maxItems)
+        val output = visible.take(maxItems)
         val joined = output.joinToString("\n")
         return ToolExecution(buildJsonObject {
             put("ok", inspected > 0)
@@ -122,22 +152,33 @@ internal object PhoneCollect : PhoneTool {
             put("scrolls", scrolled)
             put("items", output.size)
             put("stoppedBecause", stopped)
-            put("truncated", collected.size > maxItems || joined.length > 49_000)
+            // 读到 pages 上限才停、最后一屏还有新内容:列表多半还没到底。只告诉模型这件事和怎么接着读,不改读法
+            if (stopped == "page_limit" && noNewPages == 0) put("pageLimitNote",
+                "Stopped after $pages screens because of the pages limit; the list may continue. " +
+                    "Call phone_collect again (it continues from the current screen) or with a larger pages value to read the rest.")
+            // 读到条数上限才停:停下的那一屏刚加进来新行,列表同样多半没到底;这一屏只取到上限,再叫一次会整屏重读
+            if (stopped == "item_limit") put("itemLimitNote",
+                "Stopped after $maxItems items because of the maxItems limit; the list may continue. " +
+                    "Call phone_collect again (it continues from the current screen, so rows already read on it will appear again) " +
+                    "or with a larger maxItems value to read the rest.")
+            put("truncated", visible.size > maxItems || joined.length > 49_000)
             put("text", Untrusted.wrapWithin(joined, 50_000))
             finalScreen?.get("snapshotId")?.let { put("snapshotId", it) }
         })
     }
 
-    private fun pageLines(content: JsonObject, fromY: Int, toY: Int): List<String> {
-        data class Line(val text: String, val top: Int, val bottom: Int, val left: Int)
-        val out = mutableListOf<Line>()
+    internal data class PageLine(val text: String, val top: Int, val bottom: Int, val left: Int)
+
+    /** 这一屏区域内的文字行(按位置排序、去掉同位置重复),带位置,吸附行判断用同一份取字。 */
+    internal fun pageEntries(content: JsonObject, fromY: Int, toY: Int): List<PageLine> {
+        val out = mutableListOf<PageLine>()
         fun add(value: String?, bounds: JsonArray?) {
             val text = value?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
             if (text.isEmpty()) return
             val top = (bounds?.getOrNull(1) as? JsonPrimitive)?.intOrNull ?: 0
             val bottom = (bounds?.getOrNull(3) as? JsonPrimitive)?.intOrNull ?: 999
             val left = (bounds?.getOrNull(0) as? JsonPrimitive)?.intOrNull ?: 0
-            if (bottom >= fromY && top <= toY) out += Line(text, top, bottom, left)
+            if (bottom >= fromY && top <= toY) out += PageLine(text, top, bottom, left)
         }
         fun visit(node: JsonObject) {
             val bounds = node["bounds"] as? JsonArray
@@ -154,18 +195,30 @@ internal object PhoneCollect : PhoneTool {
         }
         if (out.isEmpty()) (content["elements"] as? JsonArray)?.forEach { element ->
             val obj = element as? JsonObject ?: return@forEach
-            if (obj["secret"] != JsonPrimitive(true)) add((obj["name"] as? JsonPrimitive)?.contentOrNull, obj["bounds"] as? JsonArray)
+            if (obj["secret"] != JsonPrimitive(true)) add((obj["name"] as? JsonPrimitive)?.contentOrNull, boundsFromCenter(obj))
         }
         // OCR 只包含树里缺失的文字；与树文本按屏幕位置合并，群聊才不会把补出的消息都放到末尾。
         (content["visibleText"] as? JsonArray)?.forEach { entry ->
             val obj = entry as? JsonObject ?: return@forEach
             add((obj["text"] as? JsonPrimitive)?.contentOrNull, obj["bounds"] as? JsonArray)
         }
-        val sorted = out.sortedWith(compareBy(Line::top, Line::left))
+        val sorted = out.sortedWith(compareBy(PageLine::top, PageLine::left))
         return sorted.filterIndexed { index, line ->
             val previous = sorted.getOrNull(index - 1)
             previous == null || previous.text != line.text || minOf(previous.bottom, line.bottom) <= maxOf(previous.top, line.top)
-        }.map(Line::text)
+        }
+    }
+
+    /** 由元素列表的 center+size 重建 bounds=[l,t,r,b](0–999),供回退路径复用统一的位置归并逻辑。 */
+    private fun boundsFromCenter(obj: JsonObject): JsonArray? {
+        val c = obj["center"] as? JsonObject
+        val s = obj["size"] as? JsonArray
+        val cx = (c?.get("x") as? JsonPrimitive)?.intOrNull
+        val cy = (c?.get("y") as? JsonPrimitive)?.intOrNull
+        val w = (s?.getOrNull(0) as? JsonPrimitive)?.intOrNull
+        val h = (s?.getOrNull(1) as? JsonPrimitive)?.intOrNull
+        if (cx == null || cy == null || w == null || h == null) return null
+        return JsonArray(listOf(JsonPrimitive(cx - w / 2), JsonPrimitive(cy - h / 2), JsonPrimitive(cx + w / 2), JsonPrimitive(cy + h / 2)))
     }
 
     private fun failure(error: String) = ToolExecution(buildJsonObject { put("ok", false); put("error", error) })

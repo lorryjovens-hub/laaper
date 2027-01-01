@@ -1,8 +1,10 @@
 package com.wangzan101.mika.core.cap.web
 
+import com.wangzan101.mika.core.net.str
 import com.wangzan101.mika.core.cap.web.cdp.CdpEvaluationException
 import com.wangzan101.mika.core.cap.web.cdp.CdpSession
-import com.wangzan101.mika.core.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.workspace.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -174,7 +176,7 @@ class ElementProbe(private val session: CdpSession, private val timeoutMs: Long 
         (0 until expected).map { i ->
             async {
                 val oid = byIndex[i] ?: return@async Ref(null, null, null)
-                val node = runCatching {
+                val node = runSuspendCatching {
                     session.send("DOM.describeNode", buildJsonObject { put("objectId", oid) }, timeoutMs = callTimeoutMs)["node"] as? JsonObject
                 }.getOrNull()
                 Ref(oid, node?.int("backendNodeId"), node?.str("frameId"))
@@ -187,7 +189,7 @@ class ElementProbe(private val session: CdpSession, private val timeoutMs: Long 
         return parseFrameTree(tree)
     }
 
-    private suspend fun frameOwner(frameId: String): Int? = runCatching {
+    private suspend fun frameOwner(frameId: String): Int? = runSuspendCatching {
         session.send("DOM.getFrameOwner", buildJsonObject { put("frameId", frameId) }, timeoutMs = callTimeoutMs).int("backendNodeId")
     }.getOrNull()
 
@@ -196,7 +198,7 @@ class ElementProbe(private val session: CdpSession, private val timeoutMs: Long 
         parseAxTree(nodes.orEmpty().mapNotNull { it as? JsonObject }, frameId)
     }.getOrElse { if (it is CancellationException) throw it else emptyList() }
 
-    private suspend fun listens(objectId: String): Boolean = runCatching {
+    private suspend fun listens(objectId: String): Boolean = runSuspendCatching {
         val l = session.send("DOMDebugger.getEventListeners", buildJsonObject { put("objectId", objectId) }, timeoutMs = callTimeoutMs)["listeners"] as? JsonArray
         l.orEmpty().any { (it as? JsonObject)?.str("type") in POINTER_EVENTS }
     }.getOrElse { if (it is CancellationException) throw it else false }
@@ -231,7 +233,7 @@ class ElementProbe(private val session: CdpSession, private val timeoutMs: Long 
         runCatching { place(anchor, anchor.ownerId?.let { boxOf(it, content = true) }) }.getOrElse { if (it is CancellationException) throw it else null }
     }
 
-    private suspend fun boxOf(backendId: Int, content: Boolean = false): ElementFusion.Box? = runCatching {
+    private suspend fun boxOf(backendId: Int, content: Boolean = false): ElementFusion.Box? = runSuspendCatching {
         val model = session.send("DOM.getBoxModel", buildJsonObject { put("backendNodeId", backendId) }, timeoutMs = callTimeoutMs)["model"] as? JsonObject
         quadBox(model?.get(if (content) "content" else "border") as? JsonArray)
     }.getOrElse { if (it is CancellationException) throw it else null }
@@ -245,7 +247,7 @@ class ElementProbe(private val session: CdpSession, private val timeoutMs: Long 
     }
 
     private suspend fun hitAt(at: Pair<Double, Double>): Int? {
-        return runCatching {
+        return runSuspendCatching {
             session.send(
                 "DOM.getNodeForLocation",
                 buildJsonObject {
@@ -340,7 +342,6 @@ class ElementProbe(private val session: CdpSession, private val timeoutMs: Long 
             return ElementFusion.Box(xs.min(), ys.min(), xs.max(), ys.max())
         }
 
-        private fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.takeIf { it.isString }?.content
         private fun JsonObject.int(k: String) = (this[k] as? JsonPrimitive)?.intOrNull
 
         private fun ms(since: Long) = (System.nanoTime() - since) / 1_000_000

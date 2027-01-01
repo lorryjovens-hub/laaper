@@ -23,7 +23,7 @@ class WorkspaceFileGate(private val sys: FdSys) {
     /** 读:普通文件、只有一个硬链接;[under] 给出时文件必须直接在 `<root>/<under>/` 里。 */
     fun openRead(root: File, rel: String, under: String? = null): GatedFile = open(root, rel, under, OpenHow.READ, createDirs = false)
 
-    /** 新建(已有同名的报 file_exists,从不覆盖);缺的目录逐段建。 */
+    /** 新建(已有同名的报 file_exists,从不覆盖);缺的目录(包括根目录本身)逐段建。 */
     fun createNew(root: File, rel: String, under: String? = null): GatedFile = open(root, rel, under, OpenHow.CREATE_NEW, createDirs = true)
 
     /** 写:没有就建;已有的核实后才截断([append] 时接着写),所以截断不到链进来的别的文件。 */
@@ -36,7 +36,7 @@ class WorkspaceFileGate(private val sys: FdSys) {
     /** 在 `<root>/<dir>/` 里新建 [name];重名时依次试「name (2).ext」……,至多 [max] 个。返回实际名字与句柄。 */
     fun createNumbered(root: File, dir: String, name: String, max: Int = 999): Pair<String, GatedFile> {
         for (n in 1..max) {
-            val candidate = numbered(name, n)
+            val candidate = FileNames.numbered(name, n)
             try {
                 return candidate to createNew(root, "$dir/$candidate", under = dir)
             } catch (e: SandboxError) {
@@ -117,6 +117,8 @@ class WorkspaceFileGate(private val sys: FdSys) {
         val st = sys.lstat(dir, name) ?: return
         if (st.kind == FdStat.Kind.DIR) {
             if (depth > MAX_DEPTH) throw IOException("directory tree too deep to delete")
+            // 打开前先按名字把目录改成可写(不打开、不跟链接):只读目录也能打开再删,而不是卡在 EACCES(#629)。
+            runCatching { sys.chmodAt(dir, name, 448 /* 0700 */) }
             val sub = try { sys.openDir(dir, name, create = false) } catch (e: FdSysException) { null }
             if (sub != null) sub.use {
                 // 删的过程中被挪到根目录外面的,不跟着删
@@ -132,7 +134,7 @@ class WorkspaceFileGate(private val sys: FdSys) {
         val segs = segments(rel)
         if (segs.isEmpty()) throw notAFile()
         if (under != null && segs.dropLast(1) != segments(under)) throw outside()
-        val rootFd = openRoot(root)
+        val rootFd = openRoot(root, createDirs)
         val rootReal: String
         val dir: OpenFd
         try {
@@ -174,7 +176,7 @@ class WorkspaceFileGate(private val sys: FdSys) {
     }
 
     private fun <T> anchored(root: File, segs: List<String>, create: Boolean, block: (String, OpenFd) -> T): T {
-        val rootFd = openRoot(root)
+        val rootFd = openRoot(root, create)
         try {
             val rootReal = rootFd.realPath()
             val dir = walk(rootFd, segs, create)
@@ -189,7 +191,11 @@ class WorkspaceFileGate(private val sys: FdSys) {
         }
     }
 
-    private fun openRoot(root: File): OpenFd = try { sys.openRoot(root) } catch (e: FdSysException) { throw map(e, dirStep = true) }
+    /** 打开根目录;[create] 时根目录自己还不存在就先建(根目录是宿主给的路径,不在沙箱里)。 */
+    private fun openRoot(root: File, create: Boolean): OpenFd {
+        if (create) root.mkdirs()
+        return try { sys.openRoot(root) } catch (e: FdSysException) { throw map(e, dirStep = true) }
+    }
 
     private fun file(dir: OpenFd, name: String, how: OpenHow): OpenFd =
         try { sys.openFile(dir, name, how) } catch (e: FdSysException) { throw map(e, dirStep = false) }
@@ -231,13 +237,6 @@ class WorkspaceFileGate(private val sys: FdSys) {
             return rel.split('/').filter { it.isNotEmpty() && it != "." }.onEach {
                 if (it == "..") throw SandboxError(OUTSIDE, "The path is not allowed.", recoverable = true)
             }
-        }
-
-        /** 「a.csv」→「a (2).csv」;没有扩展名的直接加在后面。 */
-        fun numbered(name: String, n: Int): String {
-            if (n <= 1) return name
-            val dot = name.lastIndexOf('.')
-            return if (dot > 0) "${name.substring(0, dot)} ($n)${name.substring(dot)}" else "$name ($n)"
         }
 
         internal fun inside(path: String, root: String): Boolean = path == root || path.startsWith(root.trimEnd('/') + "/")

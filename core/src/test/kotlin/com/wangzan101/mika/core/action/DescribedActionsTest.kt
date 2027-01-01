@@ -2,19 +2,19 @@ package com.wangzan101.mika.core.action
 
 import com.wangzan101.mika.core.assembly.toolDispatcher
 import com.wangzan101.mika.core.cap.web.FakeWebPort
-import com.wangzan101.mika.core.gate.ConfirmationGate
-import com.wangzan101.mika.core.guard.OperationGuards
+import com.wangzan101.mika.core.safety.gate.ConfirmationGate
+import com.wangzan101.mika.core.safety.guard.OperationGuards
 import com.wangzan101.mika.core.model.Part
-import com.wangzan101.mika.core.record.RunSink
-import com.wangzan101.mika.core.risk.IrrevAction
+import com.wangzan101.mika.core.run.record.RunSink
+import com.wangzan101.mika.core.safety.gate.IrrevAction
 import com.wangzan101.mika.core.testing.button
 import com.wangzan101.mika.core.testing.field
 import com.wangzan101.mika.core.tool.FakeScreen
 import com.wangzan101.mika.core.tool.execute
-import com.wangzan101.mika.core.uistate.ActionResult
-import com.wangzan101.mika.core.uistate.PageDialog
-import com.wangzan101.mika.core.uistate.ScreenPort
-import com.wangzan101.mika.core.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.ActionResult
+import com.wangzan101.mika.core.screen.uistate.PageDialog
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -36,12 +36,13 @@ private class Shop : ScreenPort by FakeScreen() {
     override suspend fun peek() = ScreenSnapshot("peek", "com.shop", shown, 1080, 2400)
     override suspend fun tapRef(ref: String, snapshotId: String) = ActionResult.Ok(changed = true).also { calls += "tap $ref" }
     override suspend fun doubleTapRef(ref: String, snapshotId: String) = ActionResult.Ok(changed = true).also { calls += "double $ref" }
+    override suspend fun longPressRef(ref: String, snapshotId: String, holdMs: Long) = ActionResult.Ok(changed = true).also { calls += "hold $ref $holdMs" }
     override suspend fun typeText(ref: String?, snapshotId: String?, text: String) = ActionResult.Ok(changed = true).also { calls += "type $ref $text" }
 }
 
 /** 按描述指目标:先在此刻那一屏里换成编号,之后判定、审批、执行和按编号的一样;对不上就不做。 */
 class DescribedActionsTest {
-    private val sink = object : RunSink { override fun event(e: com.wangzan101.mika.core.record.RunEvent) {} }
+    private val sink = object : RunSink { override fun event(e: com.wangzan101.mika.core.run.record.RunEvent) {} }
 
     private fun executor(tools: com.wangzan101.mika.core.tool.ToolDispatcher) =
         ActionExecutor(tools, OperationGuards(), ConfirmationGate(), gate = {}, recorder = ActionRecorder(sink))
@@ -95,6 +96,13 @@ class DescribedActionsTest {
         val c = content(run(executor(toolDispatcher(screen)), "phone_tap", """{"element":"登录","ref":"@e1","snapshotId":"s1"}"""))
         assertEquals(JsonPrimitive("invalid_arguments"), c["error"])
         assertTrue(screen.calls.isEmpty())
+    }
+
+    @Test fun describedLongPressKeepsHoldTime() = runTest {
+        val screen = Shop()
+        val o = run(executor(toolDispatcher(screen)), "phone_tap", """{"element":"登录","holdMs":800}""")
+        assertEquals("$o", JsonPrimitive(true), content(o)["ok"])
+        assertEquals(listOf("hold @e1 800"), screen.calls)
     }
 
     @Test fun partialMatchSaysWhatItResolvedTo() = runTest {

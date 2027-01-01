@@ -4,7 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.CalendarContract
-import com.wangzan101.mika.core.uistate.SystemAction
+import com.wangzan101.mika.core.screen.uistate.SystemAction
 
 /**
  * 系统动作用的安卓标准 intent:设闹钟、计时器、打开闹钟列表(AlarmClock),打开预填好的新日程(CalendarContract 的插入页)。
@@ -17,6 +17,9 @@ object SystemIntents {
 
     /** Mika 的兼容性自检页:内置助手认出这个组件后以 shell 身份直接开到 Mika 的屏上,不按 [allowed] 走。 */
     const val OWN_PAGE_CLASS = "com.wangzan101.mika.selfcheck.SelfCheckTargetActivity"
+
+    /** Mika 的主界面:能力层按组件名打开它,不引用界面层的类。 */
+    const val MAIN_PAGE_CLASS = "com.wangzan101.mika.ui.MainActivity"
 
     /** 能接这个 intent 的一个页面;[system] 是系统自带的 App。 */
     data class Handler(val packageName: String, val className: String, val system: Boolean)

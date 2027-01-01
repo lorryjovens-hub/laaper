@@ -1,5 +1,6 @@
 package com.wangzan101.mika.cap.web
 
+import com.wangzan101.mika.diag.MikaLog
 import android.app.Presentation
 import android.content.Context
 import android.graphics.Bitmap
@@ -8,6 +9,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -20,6 +22,7 @@ import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.FrameLayout
 import com.wangzan101.mika.cap.web.cdp.DesktopProfile
+import com.wangzan101.mika.media.copyStridedFrame
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.nio.ByteBuffer
@@ -73,7 +76,7 @@ class WebHost(private val context: Context, widthPx: Int, heightPx: Int, density
                     addedWindow = it
                 }
                 if (box == null) {
-                    Log.w(TAG, "web tabs run detached: pages may not fully render")
+                    MikaLog.w(TAG, "web tabs run detached: pages may not fully render")
                     box = FrameLayout(context).apply { layoutParams = ViewGroup.LayoutParams(width, height) }
                 }
                 virtualDisplay = vd
@@ -104,30 +107,34 @@ class WebHost(private val context: Context, widthPx: Int, heightPx: Int, density
                 presentation = p
                 c
             } catch (e: Exception) {
-                Log.w(TAG, "Presentation on private display failed, trying WindowManager", e)
+                MikaLog.w(TAG, "Presentation on private display failed, trying WindowManager", e)
                 runCatching { p?.dismiss() }
                 null
             }
         }
 
-        private fun addWindow(display: Display): FrameLayout? = try {
-            val wctx = context.createDisplayContext(display)
-                .createWindowContext(WindowManager.LayoutParams.TYPE_PRIVATE_PRESENTATION, null)
-            val wm = wctx.getSystemService(WindowManager::class.java)
-            val c = FrameLayout(wctx)
-            val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_PRIVATE_PRESENTATION,
-                0,
-                PixelFormat.OPAQUE,
-            )
-            wm.addView(c, lp)
-            windowManager = wm
-            c
-        } catch (e: Exception) {
-            Log.w(TAG, "WindowManager on private display failed, falling back to detached WebView", e)
-            null
+        private fun addWindow(display: Display): FrameLayout? {
+            // createWindowContext 是安卓 11 起才有的;更早的系统退回没有宿主的 WebView(照常渲染、截图)。
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+            return try {
+                val wctx = context.createDisplayContext(display)
+                    .createWindowContext(WindowManager.LayoutParams.TYPE_PRIVATE_PRESENTATION, null)
+                val wm = wctx.getSystemService(WindowManager::class.java)
+                val c = FrameLayout(wctx)
+                val lp = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_PRIVATE_PRESENTATION,
+                    0,
+                    PixelFormat.OPAQUE,
+                )
+                wm.addView(c, lp)
+                windowManager = wm
+                c
+            } catch (e: Exception) {
+                MikaLog.w(TAG, "WindowManager on private display failed, falling back to detached WebView", e)
+                null
+            }
         }
 
         fun copy(): Bitmap? = synchronized(frameLock) { frame?.let { Bitmap.createBitmap(it, 0, 0, width, height) } }
@@ -160,7 +167,7 @@ class WebHost(private val context: Context, widthPx: Int, heightPx: Int, density
                     frameHandler.postDelayed(::copyPending, wait)
                 }
             } catch (e: Throwable) {
-                Log.w(TAG, "frame acquire failed", e)
+                MikaLog.w(TAG, "frame acquire failed", e)
             }
         }
 
@@ -176,22 +183,13 @@ class WebHost(private val context: Context, widthPx: Int, heightPx: Int, density
                     val cur = frame
                     val target = if (cur != null && cur.width == stridePx && cur.height == image.height) cur
                     else Bitmap.createBitmap(stridePx, image.height, Bitmap.Config.ARGB_8888).also { cur?.recycle() }
-                    val src = plane.buffer.apply { rewind() }
-                    val needed = target.byteCount
-                    if (src.remaining() >= needed) target.copyPixelsFromBuffer(src)
-                    else {
-                        // 最后一行可能不带填充,缓冲比整块位图短:先垫进一块等长的缓冲
-                        val s = scratch?.takeIf { it.capacity() == needed } ?: ByteBuffer.allocateDirect(needed).also { scratch = it }
-                        s.clear()
-                        s.put(src)
-                        s.rewind()
-                        target.copyPixelsFromBuffer(s)
-                    }
+                    // 最后一行可能不带填充,缓冲比整块位图短:copyStridedFrame 先垫进一块等长的缓冲
+                    scratch = copyStridedFrame(target, plane.buffer, scratch)
                     frame = target
                 }
                 lastCopyAt = SystemClock.uptimeMillis()
             } catch (e: Throwable) {
-                Log.w(TAG, "frame copy failed", e)
+                MikaLog.w(TAG, "frame copy failed", e)
             } finally {
                 image.close()
             }
@@ -266,7 +264,7 @@ class WebHost(private val context: Context, widthPx: Int, heightPx: Int, density
         return try {
             Layer(phoneWidth, phoneHeight, phoneDpi, PHONE_NAME).also { phone = it }
         } catch (e: Throwable) {
-            Log.w(TAG, "phone-size web display failed; mobile pages use the desktop-size display", e)
+            MikaLog.w(TAG, "phone-size web display failed; mobile pages use the desktop-size display", e)
             phoneFailed = true
             null
         }
@@ -278,7 +276,7 @@ class WebHost(private val context: Context, widthPx: Int, heightPx: Int, density
         return try {
             Layer(DesktopProfile.HOST_WIDTH, DesktopProfile.HOST_HEIGHT, DesktopProfile.HOST_DPI, "mika-web-desktop").also { desktop = it }
         } catch (e: Throwable) {
-            Log.w(TAG, "desktop-size web display failed; desktop pages use the phone-size display", e)
+            MikaLog.w(TAG, "desktop-size web display failed; desktop pages use the phone-size display", e)
             desktopFailed = true
             null
         }

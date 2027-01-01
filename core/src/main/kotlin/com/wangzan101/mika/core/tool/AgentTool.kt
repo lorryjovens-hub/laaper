@@ -1,7 +1,7 @@
 package com.wangzan101.mika.core.tool
 
-import com.wangzan101.mika.core.observation.Observation
-import com.wangzan101.mika.core.risk.GateTarget
+import com.wangzan101.mika.core.screen.observation.Observation
+import com.wangzan101.mika.core.safety.gate.GateTarget
 import com.wangzan101.mika.core.action.Risk as ApprovalRisk
 import kotlinx.serialization.json.JsonObject
 
@@ -24,16 +24,30 @@ enum class Concurrency { Serial, ParallelSafe }
  * 屏幕上的动作与读屏在几种界面上各有一个同动词的工具。
  */
 enum class Verb {
-    Observe, ListElements, Query, Collect, PhoneRun, PhoneFind, PhoneExtract, PhoneDialog, PhoneEvent, PhoneGesture, PhoneCommand, Screenshot, ViewPastScreens, ViewUserScreen, Describe, FindVisually, Diagnose,
+    Observe, ListElements, Query, Collect, PhoneRun, DoEach, PhoneFind, PhoneExtract, PhoneDialog, PhoneEvent, PhoneGesture, PhoneCommand, Screenshot, ViewPastScreens, ViewUserScreen, Describe, FindVisually, Diagnose,
     Tap, TypeText, ClearText, Scroll, Swipe, Back, PressKey,
-    ListApps, LaunchApp, OpenLink, ShareText, AppAfterTask,
-    SetAlarm, SetTimer, ShowAlarms, AddCalendarEvent, SetWheel,
+    ListApps, LaunchApp, OpenLink, ShareText, ShareAudio, ShareImage, ShareVideo, AppAfterTask, TakeUserApp, PresentToUser,
+    SetAlarm, SetTimer, ShowAlarms, AddCalendarEvent, BulkAddCalendarEvents, SetWheel,
     Navigate, ReadPage, EvaluateJs, SiteCommand, Tabs, Downloads, Upload, SiteMode, Script, Interact, Capture, WaitFor, KeepOpen,
-    RunCommand, RunBundledScript, ReadFile, WriteFile, SearchFiles, ShareFile,
+    RunCommand, RunBundledScript, PluginScript, ReadFile, WriteFile, SearchFiles, ShareFile, ViewImage,
+    EditFile, ListFiles, JobStatus, JobOutput, JobStop,
+    ListDeviceFiles, CopyDeviceFile, CopyMediaToWorkspace, SearchDeviceFiles, UpdateDeviceDirectoryDescription,
+    AudioGenerate, AudioSave, AudioTranscribe, Speak,
+    ImageGenerate, ImageEdit, ImageSave,
+    VideoFrames, VideoInfo, VideoSave, VideoGenerate,
+    MiniAppOpen, MiniAppQuery, MiniAppRun, MiniAppUndo, MiniAppSave,
+    RootCommand,
+    Skydive,
+    CallState, CallDial, CallAnswer, CallHangup, CallTakeover,
     Wait, AskUser, RequestConfirmation, HandToUser, HandleObstacle, EndNotDone,
-    KnowledgeSearch, KnowledgeRead, SkillSearch, SkillRead, SkillSave, MemorySearch, MemorySave, ProfileEdit, HistoryRead,
+    KnowledgeSearch, KnowledgeRead, SkillSearch, SkillRead, SkillSave, SkillImport, MemorySearch, MemorySave, MemoryEdit, ProfileEdit, HistoryRead, NoticesRead, WebSearch, WebFetch, ChannelSendOwner,
+    TaskMemorySearch, TaskMemoryTimeline, TaskMemoryStep,
     ScheduleTask,
-    SpawnAgent, SettingsList, SettingsSet,
+    PhoneDataRead, PhoneDataWrite, SmsSend,
+    SpawnAgent, SettingsList, SettingsSearch, SettingsGet, SettingsSet,
+    DiagHealth, DiagFailures, DiagRun, DiagLogs, DiagConnection, DiagConfigSnapshot,
+    SelfStatus, SelfOpenScreen, SelfOpenFile, SelfNotify, SelfCopy,
+    SelfOpenBrowser, SelfSearch, SelfSites, SelfLogin, SelfConfirmLogin, SelfFavorites, SelfUserPage,
 }
 
 /** 按名字查得到的工具声明。 */
@@ -86,13 +100,22 @@ internal interface AgentTool : ToolInfo {
     /** 不动屏幕(沙箱一类):不过锁屏关卡、不进屏幕守卫,结果里的图是文件不是屏幕画面。 */
     val offScreen: Boolean get() = false
     val risk: Risk
+    /** A read tool may have an optional write mode; that invocation must use the execution entry point. */
+    fun readOnly(args: JsonObject): Boolean = readOnly
     /** 非界面能力可直接声明审批风险；界面工具仍按目标和当前观察判。 */
     val approvalRisk: ApprovalRisk? get() = null
+    /** 按这次调用的参数声明的审批风险(同一个工具有的调用要问、有的不用,如 root 命令);默认同 [approvalRisk]。 */
+    fun approvalRisk(args: JsonObject): ApprovalRisk? = approvalRisk
     val concurrency: Concurrency get() = Concurrency.Serial
     /** 不可逆判定按什么看这次调用的目标;External 的工具必须给,其余为 null(不判)。 */
     val gateTarget: GateTarget? get() = null
     /** 自己不动界面,里面的动作一个个经执行入口回来(页面脚本):不过锁屏关卡,也不能作为只读调用。 */
     val composite: Boolean get() = false
+    /**
+     * 里面的动作各自经执行入口、各有时限(页面脚本、do_each、沙箱命令),或者里面是另一个完整的任务循环(子代理):
+     * 外层不再套单步动作总时限([com.wangzan101.mika.core.action.OriginPolicy.actionCapMs]),否则正常的长容器会被掐断。
+     */
+    val boundedInside: Boolean get() = composite
     /**
      * 能力那一组收着时也提供的入口(见 [ToolGroups]):收着时用短说明(prompts/entries/<工具名>.md),展开后换回全文。
      * 不是入口为 null。

@@ -1,7 +1,8 @@
 package com.wangzan101.mika.settings
 
-import com.wangzan101.mika.core.shell.BuiltinShellFailure
-import com.wangzan101.mika.core.shell.BuiltinShellStatus
+import com.wangzan101.mika.core.device.shell.BuiltinShellFailure
+import com.wangzan101.mika.core.device.shell.BuiltinShellStatus
+import com.wangzan101.mika.core.device.shell.ShizukuPlatformState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -68,6 +69,18 @@ class PrerequisitesTest {
     }
 
     @Test
+    fun restrictedSettingsStateReachesTheAccessibilityProblem() {
+        val c = Prerequisites.check(
+            ready.copy(accessibility = AccessibilityState.EnabledNotRunning, restrictedSettings = true),
+            hasMainModel = true,
+        )
+        assertEquals(
+            listOf(Problem.Accessibility(AccessibilityState.EnabledNotRunning, restrictedSettings = true)),
+            c.problems,
+        )
+    }
+
+    @Test
     fun notificationsOffOnlyWarns() {
         val c = Prerequisites.check(ready.copy(notificationsAllowed = false), hasMainModel = true)
         assertTrue(c.canStartTask)
@@ -122,6 +135,18 @@ class PrerequisitesTest {
         assertTrue(c.canStartTask)
     }
 
+    // 设置首页顶上只提示要先处理的问题:通知、焦点这类偏好和提醒都不占那里,有挡任务的问题时照旧排在前面
+    @Test
+    fun headlineSkipsPreferenceWarnings() {
+        val warnings = listOf(
+            ready.copy(notificationsAllowed = false),
+            ready.copy(attentionLowered = true, resultLowered = true),
+            ready.copy(sdkInt = 33, notificationsAllowed = false),
+        )
+        for (s in warnings) assertEquals(null, Prerequisites.check(s, hasMainModel = true).headline)
+        assertEquals(Problem.NoModel, Prerequisites.check(ready.copy(notificationsAllowed = false), hasMainModel = false).headline)
+    }
+
     // 「需要你处理」和「任务结果」两个频道各种组合:一处判断,带上是哪个被调低
     @Test
     fun loweredChannelCombinations() {
@@ -160,5 +185,30 @@ class PrerequisitesTest {
             listOf<Problem>(Problem.SystemTooOld),
             Prerequisites.check(ready.copy(sdkInt = 30, builtinShell = BuiltinShellStatus.NotPaired), hasMainModel = true).problems,
         )
+    }
+
+    @Test
+    fun shizukuTransportFieldsAndPhoneHelperGating() {
+        val shizukuStatus = ready.copy(
+            shizuku = ShizukuPlatformState(installed = true, running = true, permissionGranted = true),
+            wirelessPaired = false,
+            shizukuStart = true,
+        )
+        val ok = Prerequisites.check(shizukuStatus, hasMainModel = true)
+        assertTrue(ok.canStartTask)
+        assertTrue(ok.phoneReady)
+        assertTrue(ok.problems.isEmpty())
+
+        val needPerm = BuiltinShellStatus.Failed(BuiltinShellFailure.ShizukuPermissionNeeded)
+        val blocked = Prerequisites.check(
+            shizukuStatus.copy(
+                builtinShell = needPerm,
+                shizuku = ShizukuPlatformState(installed = true, running = true, permissionGranted = false),
+            ),
+            hasMainModel = true,
+        )
+        assertTrue(blocked.canStartTask)
+        assertFalse(blocked.phoneReady)
+        assertEquals(listOf<Problem>(Problem.PhoneHelper(needPerm)), blocked.problems)
     }
 }

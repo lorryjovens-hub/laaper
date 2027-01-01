@@ -5,7 +5,6 @@ import android.net.LocalSocketAddress
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.wangzan101.mika.chat.SharedFile
 import com.wangzan101.mika.core.cap.sandbox.CommandResult
 import com.wangzan101.mika.core.cap.sandbox.SandboxStatus
 import kotlinx.coroutines.runBlocking
@@ -46,7 +45,7 @@ class BridgeDeviceTest {
     // 导出到「下载/Mika」的测试文件删掉,不留在用户的下载目录里
     @After fun deleteExported() {
         for (f in shared) runCatching { context.contentResolver.delete(Uri.parse(f.uri), null, null) }
-        SandboxDirs(context).workspace("bridge-ws").deleteRecursively()
+        SandboxDirs(context).workspace(WorkspaceKey.Conversation("bridge-ws")).deleteRecursively()
     }
 
     @Test fun progressReachesCallback() {

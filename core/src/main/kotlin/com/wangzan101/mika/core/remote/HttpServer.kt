@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.remote
 
+import com.wangzan101.mika.core.model.takeWhole
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -23,8 +24,23 @@ class HttpRequest(
     val query: String = "",
     /** 失败冷却按它记。本地监听就是对方地址;经网关转发的是网关看到的调用方地址,与本地地址分开记。 */
     val source: String = remote.hostAddress ?: "?",
+    /** 已认证连接的任务归属;未经过 RemoteAccess 的适配器调用只使用兼容作用域。 */
+    val accessOwner: String? = null,
+    /** 凭网页版 AI 授权来的:是哪个授权过的客户端(编号和它报的名字);凭令牌来的为 null。 */
+    val accessClient: RemoteOAuth.ClientRef? = null,
+    /** 这次请求的连接还在不在(对方放弃时关掉连接);经网关转来的没有连接可看,为 null。 */
+    val watch: ConnectionWatch? = null,
+    /** 凭自己的令牌([TokenClients] 发的)来的:是哪个 AI 的令牌(它的编号);别的令牌为 null。 */
+    val accessGrant: String? = null,
 ) {
     fun header(name: String): String? = headers[name.lowercase()]
+    /** 独立令牌用鉴权得到的编号认客户端。网关不转 User-Agent,同一来源可能有多个客户端。 */
+    internal val grantKey: String? = accessGrant?.let { "grant:$it" }
+    /** 没有独立令牌时,仍按来源和 User-Agent 记住握手时的名字。 */
+    val connection: String get() = grantKey ?: header("user-agent")?.takeWhole(80)?.let { "$source|$it" } ?: source
+    fun ownedBy(owner: String, client: RemoteOAuth.ClientRef? = null, grant: String? = null) =
+        HttpRequest(method, path, headers, body, remote, query, source, owner, client, watch, grant)
+    fun watched(watch: ConnectionWatch) = HttpRequest(method, path, headers, body, remote, query, source, accessOwner, accessClient, watch, accessGrant)
 }
 
 class HttpResponse(val status: Int, val body: ByteArray = ByteArray(0), val headers: Map<String, String> = emptyMap()) {
@@ -75,7 +91,7 @@ class MiniHttpServer(
         running.set(false)
         runCatching { server?.close() }
         server = null
-        open.toList().forEach { runCatching { it.close() } }
+        open.forEach { runCatching { it.close() } }
         open.clear()
     }
 
@@ -109,15 +125,59 @@ class MiniHttpServer(
                     write(output, HttpResponse.empty(e.status), close = true)
                     return
                 }
-                val response = try { handler(request) } catch (e: Exception) { onError(e); HttpResponse.empty(500) }
-                val close = request.header("connection").equals("close", ignoreCase = true)
-                write(output, response, close)
+                val watcher = Watcher(socket, input, readTimeoutMs)
+                val response = try { handler(request.watched(watcher.watch)) } catch (e: Exception) { onError(e); HttpResponse.empty(500) }
+                    finally { watcher.stop() }
+                val close = request.header("connection")?.split(',')
+                    ?.any { it.trim().equals("close", ignoreCase = true) } == true
+                write(output, response, close, headOnly = request.method == "HEAD")
                 if (close) return
             }
         } catch (_: SocketException) {
         } catch (_: java.net.SocketTimeoutException) {
         } catch (e: IOException) {
             onError(e)
+        }
+    }
+
+    /**
+     * 盯着一次请求的连接:处理它的那段时间里,对方关掉连接(读到结尾)就算放弃了。要等的调用问起时([ConnectionWatch.awaitGone])
+     * 才开一个线程,一小段一小段地读;读到对方又发来的字节(下一个请求)就放回去、不再盯。处理完先停下它,再接着读下一个请求。
+     */
+    private class Watcher(private val socket: Socket, private val input: BufferedInputStream, private val readTimeoutMs: Int) {
+        @Volatile private var stopped = false
+        private var thread: Thread? = null
+        val watch = ConnectionWatch { w ->
+            synchronized(this) {
+                if (stopped || thread != null) return@synchronized
+                thread = Thread({ loop(w) }, "remote-watch").apply { isDaemon = true; start() }
+            }
+        }
+
+        private fun loop(w: ConnectionWatch) {
+            try {
+                socket.soTimeout = TICK_MS
+                while (!stopped) {
+                    input.mark(1)
+                    val b = try { input.read() } catch (_: java.net.SocketTimeoutException) { continue }
+                    if (b < 0) { w.markGone(); return }
+                    input.reset()
+                    return
+                }
+            } catch (_: IOException) {
+                w.markGone()
+            }
+        }
+
+        fun stop() {
+            val t = synchronized(this) { stopped = true; thread } ?: return
+            t.join()
+            runCatching { socket.soTimeout = readTimeoutMs }
+        }
+
+        companion object {
+            /** 一小段读多久:停下它最多多等这么久。 */
+            const val TICK_MS = 100
         }
     }
 
@@ -210,7 +270,8 @@ class MiniHttpServer(
             val out = ByteArrayOutputStream()
             while (true) {
                 val size = readLine(input).substringBefore(';').trim().toIntOrNull(16) ?: throw HttpProtocolException(400, "bad chunk")
-                if (size < 0 || out.size() + size > MAX_BODY) throw HttpProtocolException(413, "body too large")
+                // 按剩余额度检查,避免相加溢出后放行超大分块并尝试分配内存。
+                if (size < 0 || size > MAX_BODY - out.size()) throw HttpProtocolException(413, "body too large")
                 if (size == 0) {
                     while (readLine(input).isNotEmpty()) Unit
                     return out.toByteArray()
@@ -227,7 +288,8 @@ class MiniHttpServer(
             500 to "Internal Server Error", 503 to "Service Unavailable",
         )
 
-        fun write(output: OutputStream, r: HttpResponse, close: Boolean) {
+        /** HEAD 保留正文对应的响应头和长度，但不发送正文。 */
+        fun write(output: OutputStream, r: HttpResponse, close: Boolean, headOnly: Boolean = false) {
             val head = StringBuilder("HTTP/1.1 ${r.status} ${REASONS[r.status] ?: "Status"}\r\n")
             r.headers.forEach { (k, v) -> head.append(k).append(": ").append(v).append("\r\n") }
             head.append("Content-Length: ").append(r.body.size).append("\r\n")
@@ -235,7 +297,7 @@ class MiniHttpServer(
             if (close) head.append("Connection: close\r\n")
             head.append("\r\n")
             output.write(head.toString().toByteArray(Charsets.ISO_8859_1))
-            output.write(r.body)
+            if (!headOnly) output.write(r.body)
             output.flush()
         }
     }

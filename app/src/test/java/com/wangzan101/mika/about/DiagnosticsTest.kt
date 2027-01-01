@@ -1,13 +1,15 @@
 package com.wangzan101.mika.about
 
-import com.wangzan101.mika.core.adb.ConnectCandidates
-import com.wangzan101.mika.core.shell.BuiltinShellFailure
-import com.wangzan101.mika.core.shell.BuiltinShellStatus
-import com.wangzan101.mika.core.shell.PairingChannelHealth
-import com.wangzan101.mika.core.shell.PairingDiscovery
-import com.wangzan101.mika.core.shell.RecoveryCapability
-import com.wangzan101.mika.core.shell.RecoveryConsent
-import com.wangzan101.mika.core.shell.SetupStep
+import com.wangzan101.mika.core.device.adb.ConnectCandidates
+import com.wangzan101.mika.core.device.shell.BuiltinShellFailure
+import com.wangzan101.mika.core.device.shell.BuiltinShellStatus
+import com.wangzan101.mika.core.device.shell.HelperRestart
+import com.wangzan101.mika.core.device.shell.KeyInjection
+import com.wangzan101.mika.core.device.shell.PairingChannelHealth
+import com.wangzan101.mika.core.device.shell.PairingDiscovery
+import com.wangzan101.mika.core.device.shell.RecoveryCapability
+import com.wangzan101.mika.core.device.shell.RecoveryConsent
+import com.wangzan101.mika.core.device.shell.SetupStep
 import com.wangzan101.mika.settings.AccessibilityState
 import com.wangzan101.mika.settings.ChatGptSignInFailureRecord
 import com.wangzan101.mika.settings.SystemStatus
@@ -49,7 +51,7 @@ class DiagnosticsTest {
     ) = DiagnosticsSnapshot(
         generatedAtMs = now,
         app = DiagnosticsSnapshot.App("0.1.7", "cfa4380", installer, "System (zh-Hans)"),
-        device = DiagnosticsSnapshot.Device("Google", "Pixel 8", "14", 34, listOf("arm64-v8a", "armeabi-v7a"), "Ready"),
+        device = DiagnosticsSnapshot.Device("Google", "Pixel 8", "14", 34, listOf("arm64-v8a", "armeabi-v7a"), "Ready", rom = "Google, skin unknown"),
         setup = status.copy(builtinShell = shell).setupInputs(discovery, repair = false, confirmed = confirmed),
         phone = DiagnosticsSnapshot.Phone(
             accessibility = status.accessibility, wirelessDebuggingSetting = wirelessSetting,
@@ -72,15 +74,28 @@ class DiagnosticsTest {
     )
 
     @Test
+    fun coldStartShowsTotalAndSlowestSteps() {
+        val startup = com.wangzan101.mika.diag.StartupReport(
+            640, 900,
+            listOf("log init" to 3L, "capsule" to 210L, "run recovery" to 95L, "channels" to 150L).map { (n, ms) ->
+                com.wangzan101.mika.diag.StartupReport.Step(n, ms)
+            },
+        )
+        val t = Diagnostics.render(snapshot().copy(startup = startup))
+        assertTrue(t, t.contains("[Cold start]\nonCreate: 640 ms\nsince process start: 900 ms\nslowest steps: capsule 210 ms, channels 150 ms, run recovery 95 ms, log init 3 ms"))
+    }
+
+    @Test
     fun sectionsInStableOrderAndShort() {
         val t = Diagnostics.render(snapshot())
         assertTrue(t.startsWith(Diagnostics.HEADER + "\n"))
         val sections = t.lines().filter { it.startsWith("[") }
-        assertEquals(listOf("[App]", "[Device]", "[Phone control]", "[Recovery]", "[Models]", "[Recent runs]", "[Update]"), sections)
+        assertEquals(listOf("[App]", "[Device]", "[Phone control]", "[Recovery]", "[Models]", "[Recent runs]", "[Crashes]", "[Recent warnings]", "[Update]"), sections)
         assertTrue(t.contains("version: 0.1.7 (build cfa4380)"))
         assertTrue(t.contains("installer: com.android.packageinstaller"))
         assertTrue(t.contains("model: Google Pixel 8"))
         assertTrue(t.contains("android: 14 (SDK 34)"))
+        assertTrue(t.contains("rom: Google, skin unknown"))
         assertTrue(t.contains("abi: arm64-v8a, armeabi-v7a"))
         assertTrue(t.contains("arm64 sandbox: supported (Ready)"))
         assertTrue(t.contains("update available: 0.1.8"))
@@ -95,10 +110,18 @@ class DiagnosticsTest {
         )
         val t = Diagnostics.render(snapshot().copy(speech = speech))
         val sections = t.lines().filter { it.startsWith("[") }
-        assertEquals(listOf("[App]", "[Device]", "[Phone control]", "[Recovery]", "[Models]", "[Speech]", "[Recent runs]", "[Update]"), sections)
+        assertEquals(listOf("[App]", "[Device]", "[Phone control]", "[Recovery]", "[Models]", "[Speech]", "[Recent runs]", "[Crashes]", "[Recent warnings]", "[Update]"), sections)
         assertTrue(t, t.contains("speech to text: auto"))
         assertTrue(t, t.contains("built-in recognition: present, marked no response"))
         assertTrue(t, t.contains("recognition services: 1\n- com.example.voice/.Recognizer (not exported) needs android.permission.BIND_VOICE_INTERACTION"))
+        // 系统设的默认识别服务:没设时照实写(登记了服务不等于设了默认的)
+        assertTrue(t, t.contains("default recognition service: not set"))
+        val set = Diagnostics.render(snapshot().copy(speech = speech.copy(
+            defaultService = "com.example.voice/.Recognizer",
+            services = listOf("com.example.voice/.Recognizer, its own mic permission: NOT granted"),
+        )))
+        assertTrue(set, set.contains("default recognition service: com.example.voice/.Recognizer"))
+        assertTrue(set, set.contains("- com.example.voice/.Recognizer, its own mic permission: NOT granted"))
     }
 
     /** 引导页那几项来自同一个状态机:失败在连接一步,用户确认过无线调试。 */
@@ -117,6 +140,32 @@ class DiagnosticsTest {
         assertTrue(t, t.contains("attention channel: low"))
         assertTrue(t, t.contains("Wi-Fi: connected"))
         assertTrue(t, t.contains("last error: AdbConnectionException(CONNECT_FAILED)"))
+    }
+
+    @Test
+    fun helperStartupDiagnosticsSeparateLaunchTimeoutFromHandoffRejection() {
+        val snap = snapshot()
+        val timedOut = Diagnostics.render(snap.copy(phone = snap.phone.copy(helperLaunchStage = "handoff_timeout")))
+        assertTrue(timedOut, timedOut.contains("helper launch stage: handoff_timeout"))
+        assertTrue(timedOut, timedOut.contains("helper handoff rejection: none"))
+        val rejected = Diagnostics.render(snap.copy(phone = snap.phone.copy(
+            helperLaunchStage = "handoff_timeout", helperHandoffRejection = "StaleApk",
+        )))
+        assertTrue(rejected, rejected.contains("helper handoff rejection: StaleApk"))
+        val shizukuRestart = Diagnostics.render(snap.copy(setup = snap.setup.copy(restart = HelperRestart.Shizuku)))
+        assertTrue(shizukuRestart, shizukuRestart.contains("helper restart: Shizuku"))
+    }
+
+    /** 按键被系统以缺注入权限拒绝(#1107):诊断信息里有一行写明;助手没连着时如实说问不到。 */
+    @Test
+    fun keyInjectionDenialShowsInPhoneControl() {
+        val snap = snapshot()
+        val denied = Diagnostics.render(snap.copy(phone = snap.phone.copy(keyInjection = KeyInjection.diagnostics(KeyInjection.DENIED))))
+        assertTrue(denied, denied.contains("key injection: DENIED by Android (helper lacks INJECT_EVENTS"))
+        val offline = Diagnostics.render(snap.copy(phone = snap.phone.copy(keyInjection = KeyInjection.diagnostics(null))))
+        assertTrue(offline, offline.contains("key injection: unknown (helper not connected)"))
+        assertTrue(KeyInjection.diagnostics(KeyInjection.NOT_GRANTED).contains("lacks INJECT_EVENTS"))
+        assertEquals("ok", KeyInjection.diagnostics(KeyInjection.OK))
     }
 
     /** 扫过本机、用户填过端口:只写个数和有没有填,不写端口号。 */
@@ -194,6 +243,17 @@ class DiagnosticsTest {
         assertTrue(Diagnostics.render(snapshot(runs = emptyList())).contains("[Recent runs]\nnone\n"))
     }
 
+    @Test fun scheduledFailureHasAbsoluteTimeAndSafeRetrySummary() {
+        val failed = DiagnosticsSnapshot.Run(0, "failed", "model", null, 0, "demo",
+            "trigger", 4, "network", 5, 5, 0L)
+        val t = Diagnostics.render(snapshot(runs = listOf(failed, failed.copy(origin = "private task", failure = "secret message"))))
+        assertTrue(t, t.contains("started=1970-01-01T00:00:00Z, source=trigger, model_retries=4, model_error=network"))
+        assertTrue(t, t.contains("calls=5, http_requests=5, reported_tokens=0"))
+        assertFalse(t.contains("private task"))
+        assertFalse(t.contains("secret message"))
+        assertFalse(Diagnostics.render(snapshot()).contains("model_retries="))
+    }
+
     @Test
     fun modelsAndRecovery() {
         val t = Diagnostics.render(snapshot())
@@ -217,8 +277,8 @@ class DiagnosticsTest {
         assertTrue(none, none.contains("restored by helper: never"))
         assertTrue(none, none.contains("accessibility on start: ok"))
         val t = Diagnostics.render(base.copy(recovery = base.recovery.copy(
-            helperRestores = com.wangzan101.mika.core.shell.HelperRestoreReport(now - 3 * 60_000, 2, now - 60_000),
-            lastA11yLoss = com.wangzan101.mika.core.shell.A11yLossRecord(com.wangzan101.mika.core.shell.A11yLoss.Removed, now - 2 * 3_600_000),
+            helperRestores = com.wangzan101.mika.core.device.shell.HelperRestoreReport(now - 3 * 60_000, 2, now - 60_000),
+            lastA11yLoss = com.wangzan101.mika.core.device.shell.A11yLossRecord(com.wangzan101.mika.core.device.shell.A11yLoss.Removed, now - 2 * 3_600_000),
         )))
         assertTrue(t, t.contains("restored by helper: 3m ago, 2 recently, backed off 1m ago"))
         assertTrue(t, t.contains("accessibility on start: removed 2h ago"))
@@ -251,5 +311,16 @@ class DiagnosticsTest {
         assertEquals("47h ago", Diagnostics.ago(47 * 3_600_000L))
         assertEquals("3d ago", Diagnostics.ago(3 * 86_400_000L))
         assertEquals("just now", Diagnostics.ago(-5_000))
+    }
+
+    @Test
+    fun crashesShowKindAndHeadlineOnly() {
+        val text = Diagnostics.render(snapshot().copy(
+            crashes = listOf(DiagnosticsSnapshot.Crash(now - 5 * 60_000, "anr", "com.wangzan101.mika", "Input dispatching timed out")),
+            crashLoop = true,
+        ))
+        assertTrue(text, text.contains("[Crashes]"))
+        assertTrue(text, text.contains("crash loop on start: yes"))
+        assertTrue(text, text.contains("- 5m ago: anr [com.wangzan101.mika] — Input dispatching timed out"))
     }
 }

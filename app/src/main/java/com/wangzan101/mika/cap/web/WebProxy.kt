@@ -1,9 +1,9 @@
 package com.wangzan101.mika.cap.web
 
+import com.wangzan101.mika.diag.MikaLog
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -62,7 +62,7 @@ object WebProxy {
         val address = NetProxy.shared.current()
         if (address == null && !overridden) return
         Handler(Looper.getMainLooper()).post {
-            runCatching { applyNow(address) }.onFailure { Log.w(TAG, "proxy override failed: ${it.javaClass.simpleName}") }
+            runCatching { applyNow(address) }.onFailure { MikaLog.w(TAG, "proxy override failed: ${it.javaClass.simpleName}") }
         }
     }
 
@@ -92,5 +92,19 @@ object WebProxy {
         if (p.socks || !p.hasCredentials || host == null) return null
         if (!host.removeSurrounding("[", "]").equals(p.host, ignoreCase = true)) return null
         return p.user to p.password
+    }
+}
+
+/** 每个标签的主文档最多替代理答三次;下一次导航重新计数,改对设置后不必关掉标签。只在主线程使用。 */
+internal class WebProxyAuth {
+    private var answers = 0
+
+    fun onPageStarted() { answers = 0 }
+
+    fun credentialsFor(host: String?): Pair<String, String>? {
+        val credentials = WebProxy.credentialsFor(host) ?: return null
+        if (answers >= 3) return null
+        answers++
+        return credentials
     }
 }

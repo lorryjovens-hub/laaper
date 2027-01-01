@@ -1,11 +1,11 @@
 package com.wangzan101.mika.core.tool
 
-import com.wangzan101.mika.core.observation.ObsKind
+import com.wangzan101.mika.core.screen.observation.ObsKind
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.cap.sandbox.CommandResult
 import com.wangzan101.mika.core.cap.sandbox.FakeSandbox
 import com.wangzan101.mika.core.cap.sandbox.SandboxStatus
-import com.wangzan101.mika.core.knowledge.ScriptEntry
+import com.wangzan101.mika.core.learn.knowledge.ScriptEntry
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -27,6 +27,9 @@ import java.io.File
 import com.wangzan101.mika.core.cap.sandbox.SandboxTools
 import com.wangzan101.mika.core.cap.sandbox.SearchLimits
 import com.wangzan101.mika.core.assembly.toolDispatcher
+import com.wangzan101.mika.core.screen.vision.JvmTestImageOps
+import com.wangzan101.mika.core.screen.vision.VisionService
+import com.wangzan101.mika.core.screen.vision.says
 
 private var seq = 0
 private fun call(name: String, args: JsonObject) = Part.ToolCall("c${++seq}", name, args.toString())
@@ -143,9 +146,9 @@ class ToolDispatcherSandboxTest {
 
     // 沙箱就绪时看个人技能:照常返回正文,不列脚本(个人技能不在沙箱的技能目录里)
     @Test fun personalSkillViewWithSandboxReady() = runTest {
-        val catalog = com.wangzan101.mika.core.knowledge.GuideCatalog.withPersonal(
-            com.wangzan101.mika.core.knowledge.GuideCatalog.loadBundled(),
-            com.wangzan101.mika.core.skills.InMemoryPersonalSkills(com.wangzan101.mika.core.skills.personalSkill("my-trip")),
+        val catalog = com.wangzan101.mika.core.learn.knowledge.GuideCatalog.withPersonal(
+            com.wangzan101.mika.core.learn.knowledge.GuideCatalog.loadBundled(),
+            com.wangzan101.mika.core.learn.skills.InMemoryPersonalSkills(com.wangzan101.mika.core.learn.skills.personalSkill("my-trip")),
         )
         val d = toolDispatcher(FakeScreen(), false, catalog, sandbox = sb, workspace = { "conv1" })
         val r = d.execute(call("skill_read", buildJsonObject { put("name", "my-trip") })).content
@@ -203,8 +206,14 @@ class ToolDispatcherSandboxTest {
         val m = found["matches"]!!.jsonArray.single().jsonObject
         assertEquals("/workspace/out/notes.txt", m.s("file")); assertEquals("2", m.s("line"))
         val shared = d.execute(call("share_file", buildJsonObject { put("path", "out/notes.txt"); put("name", "笔记.txt") })).content
-        assertEquals("Download/Mika/笔记.txt", shared.s("savedAs"))
+        // 默认放进对话(回显示的名字),不进「下载」
+        assertEquals("笔记.txt", shared.s("shown"))
+        assertEquals(null, shared["savedAs"])
         assertEquals(File(ws, "out/notes.txt").canonicalFile, sb.shared.single().first.canonicalFile)
+        // 用户要存到手机时才存进「下载/Mika」
+        val saved = d.execute(call("share_file", buildJsonObject { put("path", "out/notes.txt"); put("download", true) })).content
+        assertEquals("Download/Mika/notes.txt", saved.s("savedAs"))
+        assertEquals(listOf(false, true), sb.downloaded)
     }
 
     @Test fun truncatedOutputSavedAndPathReturned() = runTest {
@@ -233,11 +242,30 @@ class ToolDispatcherSandboxTest {
         sb.used = 5L shl 30
         val w = dispatcher().execute(call("write_file", buildJsonObject { put("path", "a.txt"); put("content", "x") })).content
         assertEquals("storage_low", w.s("error"))
+        assertTrue(w.s("message").contains("4 GB"))
         assertFalse(File(ws, "a.txt").exists())
         sb.used = 3L shl 30
         val hinted = dispatcher().execute(call("run_command", buildJsonObject { put("command", "ls") })).content
         assertEquals("true", hinted.s("ok"))
         assertTrue(hinted.s("hint").contains("2 GB"))
+    }
+
+    /** 设成更大的工作区档位后,原来 4 GB 的写拒绝和 2 GB 提醒都跟着放宽。 */
+    @Test fun workspaceLimitsFollowTheConfiguredTier() = runTest {
+        sb.workspaceMax = 32L shl 30
+        sb.used = 5L shl 30
+        val w = dispatcher().execute(call("write_file", buildJsonObject { put("path", "a.txt"); put("content", "x") })).content
+        assertEquals("true", w.s("ok"))
+        sb.used = 17L shl 30
+        val hinted = dispatcher().execute(call("run_command", buildJsonObject { put("command", "ls") })).content
+        assertEquals("true", hinted.s("ok"))
+        assertTrue(hinted.s("hint").contains("16 GB"))
+        assertTrue(hinted.s("hint").contains("32 GB"))
+        sb.used = 33L shl 30
+        val refused = dispatcher().execute(call("write_file", buildJsonObject { put("path", "b.txt"); put("content", "x") })).content
+        assertEquals("storage_low", refused.s("error"))
+        assertTrue(refused.s("message").contains("32 GB"))
+        assertFalse(File(ws, "b.txt").exists())
     }
 
     @Test fun binaryReadIsNotText() = runTest {
@@ -258,6 +286,22 @@ class ToolDispatcherSandboxTest {
         assertEquals("true", seen.content.s("ok"))
         assertArrayEquals(png, seen.image)
         assertEquals("file_not_found", read("none.txt").content.s("error"))
+    }
+
+    @Test fun viewImageRoutesToTheVisionModel() = runTest {
+        File(ws, "note.png").writeBytes(byteArrayOf(-119, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0))
+        val vision = VisionService(says("图里写着「已订好」"), JvmTestImageOps)
+        val d = toolDispatcher(FakeScreen(), false, vision = vision, sandbox = sb, workspace = { "conv1" })
+        // 配了看图模型才提供这个工具
+        assertTrue(d.definitions().any { it.name == "view_image" })
+        assertTrue(dispatcher().definitions().none { it.name == "view_image" })
+        val r = d.execute(call("view_image", buildJsonObject { put("path", "note.png"); put("question", "写的什么字") })).content
+        assertEquals("true", r.s("ok"))
+        assertEquals("图里写着「已订好」", r.s("seen"))
+        // 不是图片按 not_text 拒绝
+        File(ws, "a.txt").writeText("hi")
+        val txt = d.execute(call("view_image", buildJsonObject { put("path", "a.txt") })).content
+        assertEquals("not_text", txt.s("error"))
     }
 
     @Test fun readFileUsesByteOffsetAndLimit() = runTest {
@@ -331,24 +375,31 @@ class ToolDispatcherSandboxTest {
         assertEquals("false", r.s("recoverable"))
     }
 
-    @Test fun installPackagesAreNotShared() = runTest {
+    @Test fun installPackagesAreShared() = runTest {
         File(ws, "app.apk").writeText("PK")
         File(ws, "notes.txt").writeText("n")
         val d = dispatcher()
-        assertEquals("share_refused_type", d.execute(call("share_file", buildJsonObject { put("path", "app.apk") })).content.s("error"))
-        assertEquals("share_refused_type", d.execute(call("share_file", buildJsonObject { put("path", "notes.txt"); put("name", "x.APKS") })).content.s("error"))
-        assertTrue(sb.shared.isEmpty())
+        val apk = d.execute(call("share_file", buildJsonObject { put("path", "app.apk") })).content
+        assertEquals(apk.toString(), "true", apk.s("ok"))
+        assertEquals("app.apk", apk.s("shown"))
+        val renamed = d.execute(call("share_file", buildJsonObject { put("path", "notes.txt"); put("name", "x.APKS") })).content
+        assertEquals(renamed.toString(), "true", renamed.s("ok"))
+        assertEquals("x.APKS", renamed.s("shown"))
+        assertEquals(
+            listOf(File(ws, "app.apk").canonicalFile, File(ws, "notes.txt").canonicalFile),
+            sb.shared.map { it.first.canonicalFile },
+        )
     }
 
     @Test fun longNamesFitInBytesAndKeepExtension() {
         val long = "长".repeat(200) + ".csv"
-        val fit = com.wangzan101.mika.core.cap.sandbox.ShareRules.fitName(long)
+        val fit = com.wangzan101.mika.core.workspace.FileNames.fit(long)
         assertTrue(fit.endsWith(".csv"))
-        assertTrue(fit.toByteArray().size <= com.wangzan101.mika.core.cap.sandbox.ShareRules.NAME_MAX_BYTES)
-        assertEquals("short.txt", com.wangzan101.mika.core.cap.sandbox.ShareRules.fitName("short.txt"))
-        val noExt = com.wangzan101.mika.core.cap.sandbox.ShareRules.fitName("名".repeat(200))
-        assertTrue(noExt.toByteArray().size <= com.wangzan101.mika.core.cap.sandbox.ShareRules.NAME_MAX_BYTES)
-        assertEquals("abc.d", com.wangzan101.mika.core.cap.sandbox.ShareRules.fitName("abcdefgh.d", maxChars = 5))
+        assertTrue(fit.toByteArray().size <= com.wangzan101.mika.core.workspace.FileNames.MAX_BYTES)
+        assertEquals("short.txt", com.wangzan101.mika.core.workspace.FileNames.fit("short.txt"))
+        val noExt = com.wangzan101.mika.core.workspace.FileNames.fit("名".repeat(200))
+        assertTrue(noExt.toByteArray().size <= com.wangzan101.mika.core.workspace.FileNames.MAX_BYTES)
+        assertEquals("abc.d", com.wangzan101.mika.core.workspace.FileNames.fit("abcdefgh.d", maxChars = 5))
     }
 
     /** 沙箱工具产出的事实(命令输出、读到的文件、写入与导出的路径)进核查证据;命令进动作清单。 */
@@ -365,10 +416,9 @@ class ToolDispatcherSandboxTest {
         // 写进去又读回来的是助手自己写的字:只记写入的路径,读回的内容不进证据
         assertTrue(e.read(ObsKind.Output).any { "/workspace/out/r.txt" in it })
         assertFalse(e.read(ObsKind.Output).toString(), e.read(ObsKind.Output).any { "报告正文" in it })
-        assertTrue(e.read(ObsKind.Output).any { "Download/Mika/r.txt" in it })
+        assertTrue(e.read(ObsKind.Output).toString(), e.read(ObsKind.Output).any { "share_file 已交给用户:r.txt" in it })
         assertTrue(e.actions.toString(), e.actions.any { it.contains("run_command(wc -l data.csv)") })
         assertTrue(e.actions.any { it.contains("share_file(out/r.txt)") })
-        assertFalse(e.nothingRead)
         // 很长的输出按头尾截短
         sb.next = { CommandResult(0, false, false, 10, "头" + "x".repeat(20_000) + "尾", 0, false) }
         d.execute(call("run_command", buildJsonObject { put("command", "cat big") }))

@@ -4,10 +4,10 @@ import com.wangzan101.mika.core.assembly.toolDispatcher
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.tool.FakeScreen
 import com.wangzan101.mika.core.tool.execute
-import com.wangzan101.mika.core.uistate.APP_IN_USE_BY_OTHER_TASK
-import com.wangzan101.mika.core.uistate.ActionResult
-import com.wangzan101.mika.core.uistate.AppWait
-import com.wangzan101.mika.core.uistate.ScreenPort
+import com.wangzan101.mika.core.screen.uistate.APP_IN_USE_BY_OTHER_TASK
+import com.wangzan101.mika.core.screen.uistate.ActionResult
+import com.wangzan101.mika.core.screen.uistate.AppWait
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -16,6 +16,20 @@ import org.junit.Test
 
 /** phone_launch_app 的 wait:另一个任务用着这个 App 时,模型可以要求等它放开再开。 */
 class LaunchWaitTest {
+    @Test fun appStoreRequiresApprovalButOtherAppsDoNot() {
+        fun launchRisk(pkg: String) = LaunchApp.approvalRisk(kotlinx.serialization.json.JsonObject(
+            mapOf("package" to kotlinx.serialization.json.JsonPrimitive(pkg))))
+        for (pkg in listOf("com.android.vending", "com.xiaomi.market")) {
+            val risk = checkNotNull(launchRisk(pkg))
+            assertEquals(com.wangzan101.mika.core.action.Approval.Ask,
+                com.wangzan101.mika.core.action.ApprovalPolicy.decide(risk))
+            assertEquals(pkg, risk.ask?.app)
+        }
+        assertEquals(null, launchRisk("com.whatsapp"))
+        assertEquals(null, launchRisk("com.android.vending.example"))
+    }
+
+
     /** 第一次打开报被占用,之后照 [busyTimes] 次数一直被占;[wait] 是等的结果。 */
     private class BusyScreen(private val wait: AppWait, private var busyTimes: Int = 1) : ScreenPort by FakeScreen() {
         val calls = mutableListOf<String>()

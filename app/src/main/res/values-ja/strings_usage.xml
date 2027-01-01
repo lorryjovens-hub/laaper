@@ -20,7 +20,6 @@
     <string name="usage_others">その他</string>
     <string name="usage_deleted">"(削除済み)"</string>
     <string name="usage_change_dates">日付を変更</string>
-    <string name="usage_last_7d">7 日間で %1$s</string>
     <plurals name="usage_missing">
         <item quantity="other">%1$d 件の呼び出しは、プロバイダーが使用量を報告しなかったため、集計に含まれていません。</item>
     </plurals>
@@ -34,4 +33,31 @@
     <string name="usage_input">入力</string>
     <string name="usage_output">出力</string>
     <string name="usage_calls">呼び出し</string>
+    <string name="usage_allowance_loading">利用枠を確認中…</string>
+    <string name="usage_allowance_unavailable">一時的に確認できません</string>
+    <string name="usage_allowance_balance">アカウント残高 %1$s</string>
+    <string name="usage_allowance_key_limit">キーの残り利用可能額 %1$s</string>
+    <string name="usage_allowance_no_key_limit">このキーに支出上限は設定されていません</string>
+    <string name="usage_allowance_reset_daily">毎日リセット</string>
+    <string name="usage_allowance_reset_weekly">毎週リセット</string>
+    <string name="usage_allowance_reset_monthly">毎月リセット</string>
+    <string name="usage_allowance_self_hosted">セルフホスト接続</string>
+    <string name="usage_allowance_unsupported">この接続では利用枠を確認できません</string>
+    <string name="chat_usage_title">会話の使用量とコンテキスト</string>
+    <string name="chat_cache_rate">入力キャッシュのヒット率</string>
+    <string name="chat_cache_coverage">キャッシュ情報のある入力 %2$s トークンのうち %1$s がヒット</string>
+    <string name="chat_request_context">メインモデルへの直近のリクエスト</string>
+    <string name="chat_no_context">コンテキストの内訳はまだ記録されていません。</string>
+    <string name="chat_request_size">%1$s · ステップ %2$d · 推定 %3$s / %4$s トークン</string>
+    <string name="chat_context_instructions">システムプロンプトとツール定義</string>
+    <string name="chat_context_dialogue">会話履歴</string>
+    <string name="chat_context_references">メモリ、知識、スキル</string>
+    <string name="chat_context_tools">ツール呼び出し、結果、画像</string>
+    <string name="chat_context_runtime">実行状態と通知</string>
+    <string name="chat_context_estimate">前回のコンテキストは約 %1$s</string>
+    <string name="chat_fold">会話のコンテキストを圧縮</string>
+    <string name="chat_fold_hint">直近の2往復を残し、それ以前の会話を端末内で短縮します。チャット履歴は変わりません。</string>
+    <string name="chat_fold_saved">保存しました。次の送信から適用されます。</string>
+    <string name="chat_fold_unchanged">短縮できる履歴はまだありません。</string>
+    <string name="chat_fold_failed">保存できませんでした。もう一度お試しください。</string>
 </resources>

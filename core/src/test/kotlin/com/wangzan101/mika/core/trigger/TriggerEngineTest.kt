@@ -2,11 +2,54 @@ package com.wangzan101.mika.core.trigger
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
+import java.time.ZoneId
 
 class TriggerEngineTest {
+    @Test fun recentWindowsAreLimitedToTheSelectedPlanAndNewestFirst() {
+        val windows = (1L..12L).map { dueAt ->
+            TriggerWindow("selected", dueAt, dueAt, state = TriggerWindowState.Delivered)
+        }.reversed() + listOf(TriggerWindow("another", 13, 13), TriggerWindow("selected", 0, 14))
+        val snapshot = TriggerSnapshot(emptyList(), windows)
+
+        assertEquals(listOf(0L) + (12L downTo 4L), snapshot.recentWindows("selected", 10).map { it.dueAtMs })
+        assertTrue(snapshot.recentWindows("never-run", 10).isEmpty())
+    }
+
+    @Test fun editingPlanInvalidatesOnlyThePendingConditionCheck() {
+        val original = TriggerDefinition("check", "t", "old action", 1_000,
+            conditionGoal = "old condition", intervalMs = 1_000)
+        val store = MemoryTriggerStore()
+        store.upsert(original)
+        val engine = TriggerEngine(store, {}) { _, _ -> }
+        engine.fire(1_000)
+        val oldWindow = store.windows().single()
+        assertEquals(TriggerWindowState.Dispatched, oldWindow.state)
+
+        assertNotNull(store.edit(original.id, TriggerEdit(original.spec.copy(goal = "new action", conditionGoal = "new condition"), startAtMs = 2_000)))
+        assertEquals(TriggerWindowState.Skipped, store.windows().single().state)
+        assertFalse(store.mark(oldWindow.key, TriggerWindowState.ActionDispatched))
+
+        engine.fire(2_000)
+        val next = store.windows().single { it.dueAtMs == 2_000L }
+        assertEquals(TriggerWindowState.Dispatched, next.state)
+        assertTrue(store.mark(next.key, TriggerWindowState.ActionDispatched))
+        assertNotNull(store.edit(original.id, TriggerEdit(store.get(original.id)!!.spec.copy(goal = "another action"))))
+        assertEquals(TriggerWindowState.ActionDispatched, store.windows().single { it.key == next.key }.state)
+    }
+
+    @Test fun editingOnlyTheScheduleKeepsTheLatestConditionHistory() {
+        val original = TriggerDefinition("check", "t", "action", 1_000, conditionGoal = "condition")
+        val current = original.copy(lastConditionMet = true, baselineValue = "new value", lastFiredAtMs = 1_000)
+        val store = MemoryTriggerStore()
+        store.upsert(current)
+        assertNotNull(store.edit(original.id, TriggerEdit(original.spec, startAtMs = 2_000)))
+        assertEquals(current.copy(nextAtMs = 2_000), store.get(original.id))
+    }
+
     @Test fun idleOnlyDueWindowWaitsForWatchdogWithoutBeingClaimed() {
         val store = MemoryTriggerStore()
         store.upsert(TriggerDefinition("idle", "t", "do", 1_000, idleOnly = true))
@@ -55,6 +98,21 @@ class TriggerEngineTest {
         assertEquals(null, store.get("once"))
     }
 
+    @Test fun partialOutcomeAfterDeliveryKeepsOneShotAndStopsRetryAlarm() {
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition("once", "t", "do", 100))
+        var armed: Long? = null
+        val engine = TriggerEngine(store, { armed = it }) { _, _ -> }
+
+        engine.fire(100)
+        assertEquals(TriggerWindowState.Dispatched, store.windows().single().state)
+        assertTrue(store.mark("once:100", TriggerWindowState.Failed, "only part completed"))
+
+        engine.rearm(200)
+        assertEquals(null, armed)
+        assertNotNull(store.get("once"))
+    }
+
     @Test fun restartMarksUncertainClaimAndRearmsOverdueWindowOnce() {
         val store = MemoryTriggerStore()
         store.upsert(TriggerDefinition("a", "t", "do", 500))
@@ -64,6 +122,55 @@ class TriggerEngineTest {
         assertEquals(TriggerWindowState.Unknown, store.windows().single().state)
         assertEquals(null, armed)
         assertTrue(store.claimDue(1_000).isEmpty())
+    }
+
+    // #259:跑过(这里是失败了)的一次性计划,恢复会被拒;就算已经是打开的(旧版本恢复过),也不再排「马上响」的闹钟空转
+    @Test fun oneShotThatAlreadyRanCannotBeResumedAndNeverArmsAnAlarm() {
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition("once", "t", "do", 1_000))
+        TriggerEngine(store, {}) { _, _ -> }.fire(1_000)
+        val armed = mutableListOf<Long?>()
+        val sent = mutableListOf<String>()
+        val engine = TriggerEngine(store, { armed += it }, idleRetryMs = 500) { t, _ -> sent += t.id }
+        // 还在跑时(窗口进行中)照常隔一会儿重查,等它结束
+        store.upsert(store.get("once")!!.copy(enabled = true))
+        engine.rearm(2_000)
+        assertEquals(2_500L, armed.single())
+        store.upsert(store.get("once")!!.copy(enabled = false))
+        armed.clear()
+        store.mark("once:1000", TriggerWindowState.Failed)
+        assertFalse(engine.setEnabled("once", true, 60_000))
+        assertFalse(store.get("once")!!.enabled)
+        assertTrue(armed.isEmpty())
+        store.upsert(store.get("once")!!.copy(enabled = true))
+        engine.fire(60_000)
+        assertTrue(sent.isEmpty())
+        assertEquals(listOf<Long?>(null), armed)
+        // 改了时间就是新的时段,照常排上、到点照常跑
+        store.upsert(store.get("once")!!.copy(nextAtMs = 120_000))
+        engine.rearm(60_000)
+        assertEquals(120_000L, armed.last())
+        engine.fire(120_000)
+        assertEquals(listOf("once"), sent)
+    }
+
+    @Test fun setEnabledPausesAndResumesRecurringPlansThatRanAndUnrunOneShotsAndReportsMissingOnes() {
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition("once", "t", "do", 5_000))
+        store.upsert(TriggerDefinition("every", "t", "do", 1_000, intervalMs = 1_000))
+        var armed: Long? = null
+        val engine = TriggerEngine(store, { armed = it }) { _, _ -> }
+        engine.fire(1_000)
+        store.mark("every:1000", TriggerWindowState.Delivered)
+        assertTrue(engine.setEnabled("every", false, 1_500))
+        assertEquals(5_000L, armed)
+        assertTrue(engine.setEnabled("once", false, 1_500))
+        assertEquals(null, armed)
+        assertTrue(engine.setEnabled("once", true, 1_500))
+        assertEquals(5_000L, armed)
+        assertTrue(engine.setEnabled("every", true, 1_500))
+        assertEquals(2_000L, armed)
+        assertFalse(engine.setEnabled("missing", true, 1_500))
     }
 
     @Test fun dueWindowDoesNotOverlapUnfinishedPriorWindow() {
@@ -96,5 +203,219 @@ class TriggerEngineTest {
         val second = nextCalendarAt("09:00", "America/New_York", emptyList(), first)
         assertEquals("2026-03-07T14:00:00Z", Instant.ofEpochMilli(first).toString())
         assertEquals("2026-03-08T13:00:00Z", Instant.ofEpochMilli(second).toString())
+    }
+
+    @Test fun rezoneDoesNotPullAnExistingDeferredCalendarPlanForwardByWeeks() {
+        val store = MemoryTriggerStore()
+        val first = Instant.parse("2027-02-01T01:00:00Z").toEpochMilli()
+        val now = Instant.parse("2027-01-01T02:00:00Z").toEpochMilli()
+        store.upsert(TriggerDefinition("local", "t", "do", first,
+            calendarTime = "09:00", calendarZone = "Asia/Shanghai"))
+        TriggerEngine(store, {}) { _, _ -> }.rezone(now, "Asia/Shanghai", ZoneId.of("Asia/Tokyo"))
+        assertEquals(Instant.parse("2027-02-02T00:00:00Z").toEpochMilli(), store.get("local")!!.nextAtMs)
+    }
+
+    @Test fun repeatedZoneChangesUseTheOriginalLowerBoundIncludingAnExactMatch() {
+        val now = Instant.parse("2027-01-01T02:00:00Z").toEpochMilli()
+        val first = Instant.parse("2027-02-01T00:00:00Z").toEpochMilli()
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition("local", "t", "do", first + 3_600_000,
+            calendarTime = "09:00", calendarZone = "Asia/Shanghai", calendarNotBeforeMs = first))
+        val engine = TriggerEngine(store, {}) { _, _ -> }
+        engine.rezone(now, "Asia/Shanghai", ZoneId.of("America/New_York"))
+        engine.rezone(now, "America/New_York", ZoneId.of("Asia/Tokyo"))
+        assertEquals(first, store.get("local")!!.nextAtMs)
+        store.claimDue(first)
+        assertEquals(null, store.get("local")!!.calendarNotBeforeMs)
+    }
+
+    @Test fun rezoneMovesFollowingLocalTimePlansToTheNewZone() {
+        val store = MemoryTriggerStore()
+        val created = Instant.parse("2026-11-01T01:00:00Z").toEpochMilli()
+        store.upsert(
+            TriggerDefinition(
+                "local", "t", "do",
+                nextCalendarAt("09:00", "Asia/Shanghai", emptyList(), created),
+                calendarTime = "09:00", calendarZone = "Asia/Shanghai",
+            )
+        )
+        val now = Instant.parse("2026-11-01T02:00:00Z").toEpochMilli()
+        TriggerEngine(store, {}) { _, _ -> }.rezone(now, "Asia/Shanghai", ZoneId.of("America/New_York"))
+        val zoned = store.get("local")!!
+        assertEquals("America/New_York", zoned.calendarZone)
+        assertEquals(
+            nextCalendarAt("09:00", "America/New_York", emptyList(), now),
+            zoned.nextAtMs,
+        )
+    }
+
+    @Test fun rezoneLeavesPinnedIntervalAndDisabledTriggersAlone() {
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition("tokyo", "t", "do", 5_000, calendarTime = "09:00", calendarZone = "Asia/Tokyo"))
+        store.upsert(TriggerDefinition("interval", "t", "do", 5_000, intervalMs = 1_000))
+        store.upsert(
+            TriggerDefinition("disabled", "t", "do", 5_000, calendarTime = "09:00", calendarZone = "Asia/Shanghai", enabled = false)
+        )
+        TriggerEngine(store, {}) { _, _ -> }.rezone(6_000, "Asia/Shanghai", ZoneId.of("America/New_York"))
+        assertEquals("Asia/Tokyo", store.get("tokyo")!!.calendarZone)
+        assertEquals(5_000L, store.get("tokyo")!!.nextAtMs)
+        assertEquals(5_000L, store.get("interval")!!.nextAtMs)
+        assertEquals(5_000L, store.get("disabled")!!.nextAtMs)
+    }
+
+    @Test fun upcomingChainsCalendarRecurrencesInTheTriggersZone() {
+        val created = Instant.parse("2026-11-01T01:00:00Z").toEpochMilli()
+        val def = TriggerDefinition(
+            "daily", "t", "do",
+            nextCalendarAt("09:00", "Asia/Shanghai", emptyList(), created),
+            calendarTime = "09:00", calendarZone = "Asia/Shanghai",
+        )
+        val after = Instant.parse("2026-11-02T02:00:00Z").toEpochMilli()
+        val times = upcoming(def, after, 3)
+        assertEquals(3, times.size)
+        assertEquals(nextCalendarAt("09:00", "Asia/Shanghai", emptyList(), after), times[0])
+        assertEquals(nextCalendarAt("09:00", "Asia/Shanghai", emptyList(), times[0]), times[1])
+        assertEquals(nextCalendarAt("09:00", "Asia/Shanghai", emptyList(), times[1]), times[2])
+    }
+
+    @Test fun reschedulingIncludesEditedFirstTimeAndUsesItForCalendarRecurrences() {
+        val edited = Instant.parse("2026-11-04T02:30:00Z").toEpochMilli()
+        val def = TriggerDefinition(
+            "daily", "t", "do", 0,
+            calendarTime = "09:00", calendarZone = "Asia/Shanghai", enabled = false,
+        ).rescheduledTo(edited, emptyList())
+        assertEquals("10:30", def.calendarTime)
+        // 只改时间:原来暂停的计划照旧暂停,要再跑得另外恢复
+        assertFalse(def.enabled)
+        val times = upcoming(def, edited, 3)
+        assertEquals(edited, times[0])
+        assertEquals(nextCalendarAt("10:30", "Asia/Shanghai", emptyList(), edited), times[1])
+        assertEquals(nextCalendarAt("10:30", "Asia/Shanghai", emptyList(), times[1]), times[2])
+    }
+
+    @Test fun reschedulingAPausedPlanKeepsItOffUntilItIsResumed() {
+        val edited = Instant.parse("2099-11-04T02:30:00Z").toEpochMilli()
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition("once", "t", "do", edited - 3_600_000, enabled = false))
+        val sent = mutableListOf<Long>()
+        val engine = TriggerEngine(store, {}, dispatch = { _, window -> sent += window.dueAtMs })
+
+        store.upsert(store.get("once")!!.rescheduledTo(edited, store.windows()))
+        engine.fire(edited)
+        assertTrue(sent.isEmpty())
+        assertEquals(false, store.get("once")!!.enabled)
+
+        assertTrue(engine.setEnabled("once", true, edited - 1))
+        engine.fire(edited)
+        assertEquals(listOf(edited), sent)
+    }
+
+    // 跑完被自动关掉的一次性计划:「改到明天再来一次」就是要再跑,改时间重新打开;改完的那一次照常执行
+    @Test fun reschedulingAOneShotThatAlreadyRanTurnsItBackOn() {
+        val first = Instant.parse("2099-11-03T02:30:00Z").toEpochMilli()
+        val again = first + 86_400_000
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition("once", "t", "do", first))
+        val sent = mutableListOf<Long>()
+        val engine = TriggerEngine(store, {}, dispatch = { _, window -> sent += window.dueAtMs })
+        engine.fire(first)
+        // 那一次没成(送达的一次性计划会被直接删掉,留下来的都是没成或结果不明的)
+        store.mark("once:$first", TriggerWindowState.Failed, "boom")
+        assertEquals(false, store.get("once")!!.enabled)
+
+        val moved = store.get("once")!!.rescheduledTo(again, store.windows())
+        assertTrue(moved.enabled)
+        store.upsert(moved)
+        engine.fire(again)
+        assertEquals(listOf(first, again), sent)
+    }
+
+    @Test fun upcomingSkipsMissedIntervalsAndLimitsOneShots() {
+        val interval = TriggerDefinition("i", "t", "do", 1_000, intervalMs = 1_000)
+        assertEquals(listOf(5_000L, 6_000L, 7_000L), upcoming(interval, 4_500, 3))
+        assertEquals(listOf(5_000L, 6_000L, 7_000L), upcoming(interval.copy(nextAtMs = 5_000), 5_000, 3))
+        val once = TriggerDefinition("once", "t", "do", 9_000)
+        assertEquals(listOf(9_000L), upcoming(once, 8_000, 3))
+    }
+
+    @Test fun dueTaskWaitsOutsideItsExecutionWindowWithoutBeingClaimed() {
+        val due = Instant.parse("2026-11-06T08:00:00Z").toEpochMilli()
+        val outside = Instant.parse("2026-11-06T08:30:00Z").toEpochMilli()
+        val opening = Instant.parse("2026-11-06T09:00:00Z").toEpochMilli()
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition(
+            "windowed", "t", "do", due,
+            executionWindowZone = "UTC", executionWindows = listOf(ExecutionWindow(9 * 60, 10 * 60)),
+        ))
+        var armed: Long? = null
+        val sent = mutableListOf<TriggerWindow>()
+        val engine = TriggerEngine(store, { armed = it }) { _, window -> sent += window }
+
+        engine.fire(outside)
+        assertTrue(sent.isEmpty())
+        assertTrue(store.windows().isEmpty())
+        assertEquals(opening, armed)
+
+        engine.fire(opening)
+        assertEquals(due, sent.single().dueAtMs)
+        assertEquals(1, store.windows().size)
+    }
+
+    @Test fun remindersAndManualRunsAreNotDelayedByExecutionWindows() {
+        val store = MemoryTriggerStore()
+        val plan = TriggerDefinition(
+            "reminder", "t", "remind", 1_000, reminderText = "remind",
+            executionWindowZone = "UTC", executionWindows = listOf(ExecutionWindow(9 * 60, 10 * 60)),
+        )
+        store.upsert(plan)
+        val sent = mutableListOf<String>()
+        TriggerEngine(store, {}) { trigger, _ -> sent += trigger.id }.fire(1_000)
+
+        assertEquals(listOf("reminder"), sent)
+        assertTrue(store.mark("reminder:1000", TriggerWindowState.Delivered))
+        assertNotNull(store.claimNow("reminder", 2_000))
+    }
+
+    @Test fun rezoneMovesCustomExecutionWindowButKeepsUtcPricingPreset() {
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition(
+            "custom", "t", "do", 5_000,
+            executionWindowZone = "Asia/Shanghai", executionWindows = listOf(ExecutionWindow(9 * 60, 10 * 60)),
+        ))
+        store.upsert(TriggerDefinition(
+            "deepseek", "t", "do", 5_000,
+            executionWindowZone = "UTC", executionWindows = DEEPSEEK_OFF_PEAK_WINDOWS,
+        ))
+
+        TriggerEngine(store, {}) { _, _ -> }.rezone(6_000, "Asia/Shanghai", ZoneId.of("America/New_York"))
+
+        assertEquals("America/New_York", store.get("custom")!!.executionWindowZone)
+        assertEquals(5_000L, store.get("custom")!!.nextAtMs)
+        assertEquals("UTC", store.get("deepseek")!!.executionWindowZone)
+    }
+
+    @Test fun rezoneMovesPausedCustomExecutionWindow() {
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition(
+            "paused", "t", "do", 5_000, enabled = false,
+            executionWindowZone = "Asia/Shanghai", executionWindows = listOf(ExecutionWindow(22 * 60, 2 * 60)),
+        ))
+
+        TriggerEngine(store, {}) { _, _ -> }.rezone(6_000, "Asia/Shanghai", ZoneId.of("America/New_York"))
+
+        assertEquals("America/New_York", store.get("paused")!!.executionWindowZone)
+        assertFalse(store.get("paused")!!.enabled)
+    }
+
+    @Test fun rezoneDoesNotMoveDeepSeekPresetCreatedWhileDeviceIsUtc() {
+        val store = MemoryTriggerStore()
+        store.upsert(TriggerDefinition(
+            "deepseek", "t", "do", 5_000,
+            executionWindowZone = "UTC", executionWindows = DEEPSEEK_OFF_PEAK_WINDOWS,
+        ))
+
+        TriggerEngine(store, {}) { _, _ -> }.rezone(6_000, "UTC", ZoneId.of("America/New_York"))
+
+        assertEquals("UTC", store.get("deepseek")!!.executionWindowZone)
     }
 }

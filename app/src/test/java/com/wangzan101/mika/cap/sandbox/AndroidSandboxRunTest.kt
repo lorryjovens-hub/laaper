@@ -36,7 +36,7 @@ class AndroidSandboxRunTest {
         assertFalse(dirs.skills.exists())
         runCatching { sb.run("c1", listOf("true"), null, 1_000) {} } // JVM 上没有启动器,启动本身会失败
         assertTrue(dirs.skills.isDirectory)
-        assertTrue(dirs.workspace("c1").isDirectory)
+        assertTrue(dirs.workspace(WorkspaceKey.Conversation("c1")).isDirectory)
         assertTrue(dirs.tmp.isDirectory)
     }
 
@@ -80,6 +80,8 @@ class AndroidSandboxRunTest {
         assertTrue(RuntimePreparer.needsWork(SandboxStatus.NotInstalled, null, "v2", skipBroken = false))
         assertTrue(RuntimePreparer.needsWork(SandboxStatus.Ready(false), "v1", "v2", skipBroken = false)) // Mika 升级了
         assertFalse(RuntimePreparer.needsWork(SandboxStatus.Ready(true), "v2", "v2", skipBroken = false))
+        assertFalse(RuntimePreparer.needsWork(SandboxStatus.Ready(false), "v2", "v2", skipBroken = false, pendingPackages = true))
+        assertTrue(RuntimePreparer.needsWork(SandboxStatus.Ready(true), "v2", "v2", skipBroken = false, pendingPackages = true))
         assertTrue(RuntimePreparer.needsWork(SandboxStatus.Broken("x"), "v2", "v2", skipBroken = false))
         assertFalse(RuntimePreparer.needsWork(SandboxStatus.Broken("x"), "v2", "v2", skipBroken = true))
         assertFalse(RuntimePreparer.needsWork(SandboxStatus.Installing(5, "解包"), null, "v2", skipBroken = false))
@@ -92,13 +94,125 @@ class AndroidSandboxRunTest {
         assertFalse(sb.launcherTimedOut(1, 60_000, 60))
     }
 
+    /** 用脚本冒充启动器跑一条命令;[launcher] 里 `$last` 是命令行最后一个参数。 */
+    private fun runWith(launcher: String, network: Boolean = false) = runBlocking {
+        val root = Files.createTempDirectory(tmp.toPath(), "launch").toFile()
+        val dirs = SandboxDirs(File(root, "files/sandbox"), File(root, "cache"), File(root, "lib"), JVM_GATE, SandboxTree())
+        dirs.lib("libmikarun.so").apply {
+            parentFile!!.mkdirs()
+            writeText("#!/bin/sh\nfor last; do :; done\n$launcher\n")
+            setExecutable(true)
+        }
+        AndroidSandbox(dirs, { SandboxStatus.Ready(network) }, { emptyList() }).run("c1", listOf("/bin/sh", "-lc", "job"), null, 5_000) {}
+    }
+
+    @Test fun diagnosticEchoOfTheProbeCommandDoesNotCountAsStartingAShell() {
+        val r = runWith("""
+            if [ -z "${'$'}PROOT_NO_SECCOMP" ]; then
+                echo "proot error: execve failed: ${'$'}last"
+                exit 1
+            fi
+            [ "${'$'}last" = job ] && { echo done; exit 0; }
+            exec /bin/sh -c "${'$'}last"
+        """.trimIndent())
+        assertEquals("done", r.output.trim())
+    }
+
+    @Test fun longLauncherDumpKeepsTheActualErrorAndExitCode() {
+        val error = "proot error: execve(\"/bin/sh\"): Function not implemented"
+        val failure = runCatching {
+            runWith("echo 'proot warning: /dev/pts'; echo '$error'; echo 'proot info: " + "x".repeat(800) + "'; exit 1")
+        }.exceptionOrNull() as SandboxError
+        assertEquals("sandbox_launcher_failed", failure.code)
+        assertTrue(failure.message, error in failure.message!!)
+        assertTrue(failure.message, "exit code 1" in failure.message!!)
+    }
+
+    @Test fun bothAccelerationProbesUseTheCommandsNetworkSetting() {
+        val launcher = """
+            while [ "$#" -gt 0 ] && [ "$1" != --net ]; do shift; done
+            echo "$2" >> "$0.net"
+            if [ "${'$'}last" = job ]; then cat "$0.net"; exit 0; fi
+            [ -z "${'$'}PROOT_NO_SECCOMP" ] && exit 1
+            exec /bin/sh -c "${'$'}last"
+        """.trimIndent()
+        for (network in listOf(false, true)) {
+            val result = runWith(launcher, network)
+            // 加速探测、关闭加速再探测、实际命令，三次启动应使用同一个联网设置。
+            val flag = if (network) "on" else "off"
+            assertEquals(listOf(flag, flag, flag), result.output.trim().lines())
+        }
+    }
+
+    /** 命令根本没跑起来:不管启动器用哪个退出码、有没有输出(#1429 无输出、#1602 报错退 1、#1612 只有警告退 255),都报启动失败并带上原话。 */
+    @Test fun launcherThatStartsNothingIsReportedWhateverItPrints() {
+        for ((out, code) in listOf(
+            "" to 255,
+            "proot error: execve(\"/bin/sh\"): Function not implemented" to 1,
+            "proot warning: can't sanitize binding \"/dev/pts\": Permission denied" to 255,
+        )) {
+            try {
+                val r = runWith("printf '%s' '${out.replace("'", "'\\''")}'; exit $code")
+                fail("exit $code [$out] was returned as a command result: ${r.exitCode}")
+            } catch (e: SandboxError) {
+                assertEquals(out, "sandbox_launcher_failed", e.code)
+                assertTrue(e.message, out in e.message!!)
+            }
+        }
+    }
+
+    /** 加速方式起不来、关掉加速起得来:命令照样跑成,不管加速失败时是哪种样子(#1429、#1602)。加速能用时不关。 */
+    @Test fun fallsBackToPlainPtraceWhenAccelerationCannotStart() {
+        for (failure in listOf("exit 255", "echo 'proot error: execve(\"/bin/sh\"): Function not implemented'; exit 1")) {
+            val r = runWith("[ -z \"\$PROOT_NO_SECCOMP\" ] && { $failure; }\n[ \"\$last\" = job ] && { echo done; exit 0; }\nexec /bin/sh -c \"\$last\"")
+            assertEquals(0, r.exitCode)
+            assertEquals("done", r.output.trim())
+        }
+        val r = runWith("[ \"\$last\" = job ] && { echo \"off=\$PROOT_NO_SECCOMP\"; exit 0; }\nexec /bin/sh -c \"\$last\"")
+        assertEquals("off=", r.output.trim())
+    }
+
+    /** 同样的退出码和输出,但别的命令跑得起来:是这条命令自己失败,原样交回。 */
+    @Test fun commandFailuresStayCommandResultsWhenTheLauncherWorks() {
+        for ((out, code) in listOf("" to 255, "proot error: no such program" to 1, "proot warning: x" to 255)) {
+            val r = runWith("if [ \"\$last\" = job ]; then printf '%s' '$out'; exit $code; fi; exec /bin/sh -c \"\$last\"")
+            assertEquals(code, r.exitCode)
+            assertEquals(out, r.output)
+        }
+    }
+
+    /** 工作区上限默认 4 GB(与设置默认档一致),注入档位后逐次现取。 */
+    @Test fun workspaceMaxComesFromTheConfiguredTier() {
+        assertEquals(com.wangzan101.mika.core.cap.sandbox.SANDBOX_WORKSPACE_MAX_BYTES, sb.workspaceMaxBytes())
+        var mb = 4L shl 30
+        val tiered = AndroidSandbox(
+            SandboxDirs(File(tmp, "tier/files/sandbox"), File(tmp, "tier/cache"), File(tmp, "tier/lib"), JVM_GATE, SandboxTree()),
+            { SandboxStatus.Ready(false) }, { emptyList() }, workspaceMax = { mb },
+        )
+        assertEquals(4L shl 30, tiered.workspaceMaxBytes())
+        mb = 32L shl 30
+        assertEquals(32L shl 30, tiered.workspaceMaxBytes())
+    }
+
+    /** 渠道图片、电脑传来的文件判断工作区余量都走 hasRoom:跟当前档位,不是写死的默认值。 */
+    @Test fun hasRoomFollowsTheConfiguredTier() {
+        val dirs = SandboxDirs(File(tmp, "room/files/sandbox"), File(tmp, "room/cache"), File(tmp, "room/lib"), JVM_GATE, SandboxTree())
+        val key = WorkspaceKey.Conversation("c1")
+        dirs.workspace(key).apply { mkdirs() }.resolve("a.bin").writeBytes(ByteArray(4096))
+        fun sandbox(max: Long) = AndroidSandbox(dirs, { SandboxStatus.Ready(false) }, { emptyList() }, workspaceMax = { max })
+        assertFalse(sandbox(2048).hasRoom(key))
+        assertTrue(sandbox(8192).hasRoom(key))
+        assertTrue(sandbox(8192).hasRoom(key, incoming = 4096))
+        assertFalse(sandbox(8192).hasRoom(key, incoming = 4097))
+    }
+
     @Test fun shareGoesToExporterWithItsOwnWorkspace() = runBlocking {
         val dirs = SandboxDirs(File(tmp, "s2/files/sandbox"), File(tmp, "s2/cache"), File(tmp, "s2/lib"), JVM_GATE, SandboxTree())
         val calls = mutableListOf<Pair<String, String>>()
         var fail: Exception? = null
         val sb = AndroidSandbox(dirs, { SandboxStatus.Ready(false) }, { emptyList() }, exporter = { g, n ->
             // 交给导出的是过了关口的句柄:内容从它读
-            calls += String(g.read(0, 100)) to n; fail?.let { throw it }; com.wangzan101.mika.chat.SharedFile(n, g.size, "Download/Mika/$n", "content://x")
+            calls += String(g.read(0, 100)) to n; fail?.let { throw it }; com.wangzan101.mika.cap.sandbox.SharedFile(n, g.size, "Download/Mika/$n", "content://x")
         })
         val f = sb.hostPath("c1", "out/a.txt", forWrite = true)!!.apply { parentFile?.mkdirs(); writeText("a") }
         assertEquals("Download/Mika/a.txt", sb.share(f, "a.txt"))
@@ -130,5 +244,21 @@ class AndroidSandboxRunTest {
         val outside = File(tmp, "secret.txt").apply { writeText("s") }
         Files.createSymbolicLink(File(ok.parentFile, "link.txt").toPath(), outside.toPath())
         assertTrue(sb.uploadCheck("c1", "/workspace/in/link.txt") != com.wangzan101.mika.core.workspace.WorkspacePathCheck.Ok)
+    }
+
+    @Test fun projectWorkspaceWireMapsToPDirAndSharesMetrics() {
+        val dirs = SandboxDirs(File(tmp, "proj/files/sandbox"), File(tmp, "proj/cache"), File(tmp, "proj/lib"), JVM_GATE, SandboxTree())
+        val sb = AndroidSandbox(dirs, { SandboxStatus.Ready(false) }, { emptyList() })
+        val projectKey = WorkspaceKey.Project("proj-alpha")
+        val ws = dirs.workspace(projectKey)
+        assertEquals("p-proj-alpha", ws.name)
+
+        val file = sb.hostPath(projectKey.wire, "notes/plan.md", forWrite = true)!!
+            .apply { parentFile?.mkdirs(); writeText("hello") }
+        assertTrue(file.canonicalPath.startsWith(ws.canonicalPath))
+        assertEquals(com.wangzan101.mika.core.workspace.WorkspacePathCheck.Ok, sb.uploadCheck(projectKey, "/workspace/notes/plan.md"))
+        assertEquals(5L, sb.workspaceBytes(projectKey))
+        val outPath = sb.saveOutput(projectKey.wire, "saved")
+        assertTrue(File(ws, outPath.removePrefix("/workspace/")).isFile)
     }
 }

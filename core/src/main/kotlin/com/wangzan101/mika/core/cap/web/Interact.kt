@@ -1,11 +1,13 @@
 package com.wangzan101.mika.core.cap.web
 
-import com.wangzan101.mika.core.uistate.CdpKeys
-import com.wangzan101.mika.core.uistate.KeyModifier
-import com.wangzan101.mika.core.risk.GateTarget
+import com.wangzan101.mika.core.model.takeWhole
+import com.wangzan101.mika.core.screen.uistate.CdpKeys
+import com.wangzan101.mika.core.screen.uistate.KeyModifier
+import com.wangzan101.mika.core.safety.gate.GateTarget
+import com.wangzan101.mika.core.prompt.Feedback
 import com.wangzan101.mika.core.prompt.Prompts
-import com.wangzan101.mika.core.uistate.ActionResult
-import com.wangzan101.mika.core.uistate.Resolved
+import com.wangzan101.mika.core.screen.uistate.ActionResult
+import com.wangzan101.mika.core.screen.uistate.Resolved
 import com.wangzan101.mika.core.tool.ArgError
 import com.wangzan101.mika.core.tool.Args
 import com.wangzan101.mika.core.tool.PAGE_REF_RE
@@ -17,16 +19,17 @@ import com.wangzan101.mika.core.tool.Verb
 import com.wangzan101.mika.core.tool.argStr
 import com.wangzan101.mika.core.tool.failCode
 import com.wangzan101.mika.core.tool.int
+import com.wangzan101.mika.core.tool.refExpired
 import com.wangzan101.mika.core.tool.str
-import com.wangzan101.mika.core.uistate.toPx
+import com.wangzan101.mika.core.screen.uistate.toPx
 import kotlinx.serialization.json.JsonObject
-import com.wangzan101.mika.core.uistate.action
-import com.wangzan101.mika.core.uistate.lastOrSnapshot
-import com.wangzan101.mika.core.uistate.lastSnapshot
-import com.wangzan101.mika.core.uistate.session
-import com.wangzan101.mika.core.uistate.withPortRef
-import com.wangzan101.mika.core.uistate.DwellStop
-import com.wangzan101.mika.core.uistate.dwellStopped
+import com.wangzan101.mika.core.screen.uistate.action
+import com.wangzan101.mika.core.screen.uistate.lastOrSnapshot
+import com.wangzan101.mika.core.screen.uistate.lastSnapshot
+import com.wangzan101.mika.core.screen.uistate.session
+import com.wangzan101.mika.core.screen.uistate.withPortRef
+import com.wangzan101.mika.core.screen.uistate.DwellStop
+import com.wangzan101.mika.core.screen.uistate.dwellStopped
 
 /** 复制、剪切、粘贴。 */
 private val CLIPBOARD_KEYS = setOf("KeyC", "KeyX", "KeyV")
@@ -96,14 +99,15 @@ internal object Interact : WebTool {
             }
             "hover" -> {
                 val at = point(a, ctx, "ref", "x", "y") ?: throw ArgError("ref", "give ref+snapshotId or x+y")
-                when (val p = portPoint(at, ctx)) { null -> ctx.action(ActionResult.Failed("ref_expired")); else -> ctx.action(w.hover(p)) }
+                withPortPoint(at, ctx) { p -> ctx.action(w.hover(p)) }
             }
             else -> {
                 val from = point(a, ctx, "ref", "x", "y") ?: throw ArgError("ref", "give ref+snapshotId or x+y for where the drag starts")
                 val to = point(a, ctx, "toRef", "toX", "toY") ?: throw ArgError("toRef", "give toRef (with snapshotId) or toX+toY for where the drag ends")
                 val steps = a.int("steps", 1, DRAG_STEPS_MAX) ?: DRAG_STEPS_DEFAULT
-                val pf = portPoint(from, ctx); val pt = portPoint(to, ctx)
-                if (pf == null || pt == null) ctx.action(ActionResult.Failed("ref_expired")) else ctx.action(w.drag(pf, pt, steps))
+                withPortPoint(from, ctx) { pf ->
+                    withPortPoint(to, ctx) { pt -> ctx.action(w.drag(pf, pt, steps)) }
+                }
             }
         }
     }
@@ -124,16 +128,18 @@ internal object Interact : WebTool {
         return WebPoint.Xy(toPx(x, s.width), toPx(y!!, s.height))
     }
 
-    /** 稳定编号开着时把模型编号翻译成端口编号;已退役为 null(ref_expired)。 */
-    private fun portPoint(p: WebPoint, ctx: ToolContext): WebPoint? {
+    /** 稳定编号开着时先翻译模型编号;失效原因原样交给统一的 ref_expired 结果,不执行动作。 */
+    private suspend fun withPortPoint(p: WebPoint, ctx: ToolContext, act: suspend (WebPoint) -> ToolExecution): ToolExecution {
         val st = ctx.session.stabilizer
-        if (p !is WebPoint.Ref || st == null) return p
-        val r = st.resolve(p.ref, p.snapshotId) as? Resolved.Current ?: return null
-        return WebPoint.Ref(r.portRef, r.portSnapshotId)
+        if (p !is WebPoint.Ref || st == null) return act(p)
+        return when (val r = st.resolve(p.ref, p.snapshotId)) {
+            is Resolved.Current -> act(WebPoint.Ref(r.portRef, r.portSnapshotId))
+            is Resolved.Stale -> refExpired(Feedback["ref_expired"], r.cause.wire)
+        }
     }
 
     override fun logTarget(o: JsonObject, r: ToolExecution, ctx: ToolContext) =
-        listOfNotNull(o.argStr("action"), o.argStr("answer"), o.argStr("key") ?: o.argStr("option")?.let { "「${it.take(40)}」" },
+        listOfNotNull(o.argStr("action"), o.argStr("answer"), o.argStr("key") ?: o.argStr("option")?.let { "「${it.takeWhole(40)}」" },
             o.argStr("ref")?.let { ref -> ctx.lastSnapshot?.elements?.firstOrNull { it.ref == ref }?.name?.takeIf(String::isNotBlank) ?: ref },
             o.argStr("toRef")?.let { "→ $it" }).joinToString(" ")
 }

@@ -38,7 +38,7 @@ class AgentLoopFrameTest {
         assertEquals((1..6).toList(), images(m.requests[6]).map { it.screenshotId })
         val seventh = m.requests[7]
         assertEquals((1..7).toList(), images(seventh).map { it.screenshotId })
-        assertTrue(seventh.none { msg -> msg.parts.any { it is Part.Text && it.text.startsWith("(更早的画面已省略") } })
+        assertTrue(seventh.none { msg -> msg.parts.any { it is Part.Text && it.text.startsWith(HistoryPruner.olderImage(0).substringBefore(";")) } })
     }
 
     @Test fun textOnlyMainGetsNoFrames() = runTest {
@@ -60,7 +60,7 @@ class AgentLoopFrameTest {
     @Test fun batchEndAttachesOneFrame() = runTest {
         val batch = call("do_steps", """{"steps":[{"tool":"phone_back","args":{}},{"tool":"phone_back","args":{}}]}""")
         val m = FakeModel(tools(batch), finish())
-        AgentLoop(m, toolDispatcher(FakeScreen(), visionEnabled = true), "BASE", flags = SpeedFlags(batchSteps = true)).run("t")
+        AgentLoop(m, toolDispatcher(FakeScreen(), visionEnabled = true), "BASE").run("t")
         val msgs = m.requests[1]
         val at = msgs.indexOfFirst { it.parts.any { p -> p is Part.ToolResult && p.callId == batch.id } }
         assertEquals(Role.User, msgs[at + 1].role)
@@ -69,11 +69,10 @@ class AgentLoopFrameTest {
     }
 
     @Test fun adaptiveBatchExecutesTwoActionsInOneModelRoundWithoutImages() = runTest {
-        val screen = FakeScreen().apply { result = com.wangzan101.mika.core.uistate.ActionResult.Ok(changed = true) }
+        val screen = FakeScreen().apply { result = com.wangzan101.mika.core.screen.uistate.ActionResult.Ok(changed = true) }
         val batch = call("do_steps", """{"steps":[{"tool":"phone_back","args":{}},{"tool":"phone_back","args":{}}]}""")
         val m = FakeModel(tools(batch), finish())
-        AgentLoop(m, toolDispatcher(screen, visionEnabled = true, adaptiveVision = true, inlineScreen = true), "BASE",
-            flags = SpeedFlags(batchSteps = true, inlineScreen = true, adaptiveVision = true)).run("t")
+        AgentLoop(m, toolDispatcher(screen, visionEnabled = true, adaptiveVision = true, inlineScreen = true), "BASE").run("t")
         assertEquals(2, m.requests.size)
         assertEquals(listOf("back", "back"), screen.calls)
         assertTrue("images in requests: ${m.requests.map { images(it).map(Part.Image::screenshotId) }}", m.requests.all { images(it).isEmpty() })

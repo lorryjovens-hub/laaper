@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="self_notify_channel">Acciones de Laaper</string>
+    <string name="self_notify_channel_desc">Lo que Laaper abre o te pide ver</string>
+    <string name="self_notify_open">Ver</string>
+    <string name="self_screen_notice">Laaper quiere mostrarte %1$s</string>
+    <string name="self_file_notice">Laaper tiene un archivo para mostrarte</string>
+    <string name="self_file_failed">No se pudo abrir ese archivo</string>
+    <string name="self_browser_notice">Toca para abrir %1$s en tu navegador</string>
+    <string name="self_browser_failed">No se pudo abrir esa página</string>
+</resources>

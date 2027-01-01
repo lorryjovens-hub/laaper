@@ -58,7 +58,9 @@ internal class Args(val tool: ToolDef, val o: JsonObject) {
             val a = (v[0] as? JsonPrimitive)?.content?.toDoubleOrNull()
             val b = (v[1] as? JsonPrimitive)?.content?.toDoubleOrNull()
             if (a != null && b != null) {
-                val c = ((a + b) / 2).roundToInt()
+                val mid = (a + b) / 2
+                if (!mid.isFinite()) throw ArgError(k, "must be a finite number")
+                val c = mid.roundToInt()
                 if (c !in 0..999) throw ArgError(k, "must be between 0 and 999")
                 return c
             }
@@ -97,6 +99,20 @@ internal class Args(val tool: ToolDef, val o: JsonObject) {
             "false", "" -> false
             else -> throw ArgError(k, "must be a boolean")
         }
+    }
+
+    /** JSON 对象参数;没给为 null。 */
+    fun obj(k: String): JsonObject? = when (val v = o[k]) {
+        null, is JsonNull -> null
+        is JsonObject -> v
+        else -> throw ArgError(k, "must be a JSON object")
+    }
+
+    /** JSON 数组参数;没给为 null。 */
+    fun arr(k: String): JsonArray? = when (val v = o[k]) {
+        null, is JsonNull -> null
+        is JsonArray -> v
+        else -> throw ArgError(k, "must be a JSON array")
     }
 
     /** [located]:也接受 find_visually 给的 @vN(点击和往一点上打字、清空能用)。 */

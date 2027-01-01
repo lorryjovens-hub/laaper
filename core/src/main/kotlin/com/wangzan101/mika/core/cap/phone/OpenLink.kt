@@ -1,6 +1,6 @@
 package com.wangzan101.mika.core.cap.phone
 
-import com.wangzan101.mika.core.gate.IrreversibleDetector
+import com.wangzan101.mika.core.safety.gate.IrreversibleDetector
 import com.wangzan101.mika.core.prompt.Feedback
 import com.wangzan101.mika.core.prompt.Prompts
 import com.wangzan101.mika.core.tool.Args
@@ -16,14 +16,15 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import com.wangzan101.mika.core.tool.LinkPolicy
-import com.wangzan101.mika.core.uistate.action
-import com.wangzan101.mika.core.uistate.session
+import com.wangzan101.mika.core.screen.uistate.action
+import com.wangzan101.mika.core.screen.uistate.session
 
 /**
  * 打开链接或设置页;只在提速开关 deepLinks 打开时提供。不可逆判定里它只是打开页面;
  * 落到付款页时让模型交给用户,页面上的操作照常过关卡。
  */
 internal object OpenLink : PhoneTool {
+    override fun approvalRisk(args: JsonObject) = storeApproval(args)
     override val verb = Verb.OpenLink
     override val batchable = true
     override val routable = true
@@ -34,7 +35,7 @@ internal object OpenLink : PhoneTool {
         Prompts.tool("phone_open_link", "settings_actions" to LinkPolicy.SETTINGS_ACTIONS.joinToString(), "app_details" to LinkPolicy.APP_DETAILS),
         mapOf(
             "uri" to str("The link to open, e.g. a link from the reference notes, or package:<name> for app details."),
-            "action" to str("An Android settings action from the list above."),
+            "action" to str("An Android settings action (android.settings.*)."),
             "package" to str("Exact package name of the app that should open the link; required for http(s) links."),
         ))
 
@@ -45,7 +46,7 @@ internal object OpenLink : PhoneTool {
         val action = a.str("action")?.trim()
         val pkg = a.str("package")?.trim()
         LinkPolicy.check(action, uri, pkg)?.let { return fail("invalid_link", it) }
-        if (action == null && (uri to pkg) !in ctx.allowedLinks) {
+        if (action == null && !ctx.linkListed(uri, pkg)) {
             return fail("invalid_link", Feedback["link_not_listed"])
         }
         // 换了页面,之前被拒的付款申报就不是这次的了

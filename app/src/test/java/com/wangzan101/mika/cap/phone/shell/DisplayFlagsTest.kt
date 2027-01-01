@@ -10,6 +10,18 @@ import org.junit.Test
  * 只去掉依赖它的那几项,其余照旧。只有 SecurityException 才值得退回。
  */
 class DisplayFlagsTest {
+    @Test fun transientScreenOffFailureGetsOnlyOneRetryUntilWakeOrRelease() {
+        val attempts = FocusAttempts()
+        repeat(2) {
+            assertTrue(attempts.take())
+            assertTrue(attempts.canTry)
+            assertTrue(attempts.take())
+            assertFalse(attempts.canTry)
+            assertFalse(attempts.take())
+            attempts.reset()
+        }
+    }
+
     // DisplayManager.VIRTUAL_DISPLAY_FLAG_*
     private val public = 1 shl 0
     private val ownContentOnly = 1 shl 3
@@ -30,6 +42,22 @@ class DisplayFlagsTest {
             base or touchFeedbackDisabled or trusted or ownDisplayGroup or alwaysUnlocked or ownFocus or stealTopFocusDisabled,
             ShellService.displayFlags(sdk = 34, trusted = true),
         )
+    }
+
+    @Test fun onlyTemporaryFocusWindowMayTakeTopFocus() {
+        val task = ShellService.displayFlags(sdk = 36, trusted = true)
+        val focus = ShellService.displayFlags(sdk = 36, trusted = true, focusWindow = true)
+        assertTrue(task and stealTopFocusDisabled != 0)
+        assertEquals(task and stealTopFocusDisabled.inv(), focus)
+        assertTrue(focus and ownFocus != 0)
+    }
+
+    /** 任务屏不抢顶层焦点的版本,主屏一熄就可能没有顶层焦点窗口:这些版本都要有临时焦点屏,别的版本不需要。 */
+    @Test fun screenOffFocusCoversEveryVersionWhoseTaskDisplayRefusesTopFocus() {
+        for (sdk in 29..37) {
+            val refuses = ShellService.displayFlags(sdk, trusted = true) and stealTopFocusDisabled != 0
+            assertEquals("sdk $sdk", refuses, ScreenOffFocus.needed(sdk))
+        }
     }
 
     @Test fun untrustedFlagsOnAndroid14DropOnlyTheTrustedOnes() {

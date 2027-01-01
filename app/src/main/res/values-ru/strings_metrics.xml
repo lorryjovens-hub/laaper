@@ -5,7 +5,6 @@
     <string name="metrics_act">Действия</string>
     <string name="metrics_other">Прочее (ожидание, повторы)</string>
     <string name="metrics_title">Статистика запусков</string>
-    <string name="metrics_sub">Время, обращения к модели и токены последних запусков</string>
     <string name="metrics_empty">Статистики пока нет. Поручите Laaper что-нибудь, и она появится здесь.</string>
     <string name="metrics_note">Учитываются только последние запуски на этом телефоне (не более %1$d). Время отсчитывается с момента, когда Laaper приступила к работе; первый отклик — это момент, когда вы впервые увидели, что она делает.</string>
     <string name="metrics_copy">Копировать JSON</string>
@@ -31,7 +30,8 @@
     <string name="metrics_output_tokens">Выходные токены</string>
     <string name="usage_cached">Попадания в кеш</string>
     <string name="metrics_no_usage">Расход не сообщён</string>
-    <string name="metrics_all_calls">Все запросы к модели</string>
+    <string name="metrics_all_calls">Все логические вызовы модели</string>
+    <string name="metrics_all_http_calls">Все HTTP-запросы</string>
     <plurals name="metrics_all_calls_value">
         <item quantity="one">%1$d (включая вспомогательные и повторные)</item>
         <item quantity="few">%1$d (включая вспомогательные и повторные)</item>

@@ -1,10 +1,11 @@
 package com.wangzan101.mika.core.agent
 
+import com.wangzan101.mika.core.model.TokenEstimate
 import com.wangzan101.mika.core.model.Author
 import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
-import com.wangzan101.mika.core.observation.ObsForm
+import com.wangzan101.mika.core.screen.observation.ObsForm
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -21,7 +22,7 @@ import com.wangzan101.mika.core.tool.Verb
  * 按一条裁剪线([Cut]):线之后的往返原样,线之前的按结果里读到的观察是什么样的东西([ObsForm],见 [BY_FORM])缩短:
  * 界面状态(读界面、动作带回的界面、回看的元素文字)一律换成 [OMITTED];页面内容、命令输出、文件、回复只在结果很大
  * (超过 [BIG_RESULT_TOKENS] 个 token)时把长字段换成 [OMITTED_READ];用户说的(记忆)和参考资料不裁。没有观察的结果按动作认。
- * 缩短后的结果留着结局(ok、错误与原因)和指回证据账本的观察编号([OBS_IDS])。线之前最近的一次全量界面不裁:之后的动作、差异要靠它才看得懂。
+ * 缩短后的结果留着结局(ok、错误与原因)。线之前最近的一次全量界面不裁:之后的动作、差异要靠它才看得懂。
  * 线之前的图换成占位(界面画面是可回看的 [olderImage],读到的图片文件是 [OMITTED_IMAGE]);用户的话连同照片不裁。
  *
  * 服务商有明确的图片上限时([limitImages]),超出才从最早的助手图片开始换占位。
@@ -33,8 +34,6 @@ object HistoryPruner {
     /** 更早的界面画面的占位。 */
     fun olderImage(imageId: Int) = "(earlier screen image omitted; to see it again use view_past_screens with ids [$imageId])"
     const val OMITTED_READ = "(content read earlier, omitted; read it again with nextOffset, path and so on if needed)"
-    /** 缩短后的结果里指回证据账本的观察编号。 */
-    const val OBS_IDS = "obsIds"
     /**
      * 超过这么多 token 的工具结果算「大结果」。工具结果多是英文和 JSON(约 4 个字符一个 token),
      * 取原来 4000 字符那条线对应的 token 数,英文结果的裁法不变;中文结果按真实占用算,比原来更早算大。
@@ -80,19 +79,36 @@ object HistoryPruner {
         val k = cut.before(starts.size)
         if (k == 0) return input
         val line = starts[k]
-        val names = callVerbs(input, tools)
-        val screens = screenResults(input)
-        // 线之前最近的全量界面
-        val anchor = (0 until line).lastOrNull { i ->
-            input[i].parts.any { it is Part.ToolResult && (names[it.callId] in FULL_VERBS || screens[it.callId] == true) }
+        val out = input.toMutableList()
+        var calls = emptyMap<String, ArrayDeque<Part.ToolCall>>()
+        var anchor = -1
+        for (i in 0 until line) {
+            val m = input[i]
+            if (m.role == Role.Assistant) calls = m.parts.callsById()
+            if (m.author == Author.User) continue
+            val parts = m.parts.map { p ->
+                when (p) {
+                    is Part.Image -> Part.Text(p.screenshotId?.let(::olderImage) ?: OMITTED_IMAGE)
+                    is Part.ToolResult -> {
+                        val verb = tools.verb(calls[p.callId]?.removeFirstOrNull()?.name)
+                        val result = if ("\"$SCREEN\":{" in p.content) parse(p.content) else null
+                        val screen = result?.get(SCREEN) as? JsonObject
+                        if (verb in FULL_VERBS || screen?.get("full") == JsonPrimitive(true)) anchor = i
+                        shrinkResult(p, verb, if (screen != null) result else null)
+                    }
+                    else -> p
+                }
+            }
+            if (parts != m.parts) out[i] = m.copy(parts = parts)
         }
-        // 用户的话(连同照片)不裁
-        return input.mapIndexed { i, m -> if (i >= line || i == anchor || m.author == Author.User) m else shrinkMessage(m, names, screens) }
+        // 调用编号可能跨轮重复，按消息位置保留线前最近一次全量界面。
+        if (anchor >= 0) out[anchor] = input[anchor]
+        return out
     }
 
     /**
      * 压到最重仍放不下时的兜底:从最新的开始,把超过 [BIG_RESULT_TOKENS] 个 token 的工具结果(不论哪种)的长字段换成 [OMITTED_READ],
-     * 结局字段和观察编号留着,直到 [fits]。用户的话不动。
+     * 结局字段留着,直到 [fits]。用户的话不动。
      */
     fun shrinkOversized(messages: List<Message>, fits: (List<Message>) -> Boolean): List<Message> {
         val out = messages.toMutableList()
@@ -101,7 +117,7 @@ object HistoryPruner {
             val m = out[i]
             if (m.author == Author.User || m.parts.none { it is Part.ToolResult && TokenEstimate.of(it.content) > BIG_RESULT_TOKENS }) continue
             out[i] = m.copy(parts = m.parts.map { p ->
-                if (p is Part.ToolResult && TokenEstimate.of(p.content) > BIG_RESULT_TOKENS) withObsIds(p, shrinkRead(p.content)) else p
+                if (p is Part.ToolResult && TokenEstimate.of(p.content) > BIG_RESULT_TOKENS) p.copy(content = shrinkRead(p.content)) else p
             })
         }
         return out
@@ -125,37 +141,17 @@ object HistoryPruner {
         }
     }
 
-    private fun shrinkMessage(m: Message, names: Map<String, Verb?>, screens: Map<String, Boolean>): Message {
-        val parts = m.parts.map { p ->
-            when (p) {
-                is Part.Image -> Part.Text(p.screenshotId?.let(::olderImage) ?: OMITTED_IMAGE)
-                is Part.ToolResult -> shrinkResult(p, names[p.callId], screens)
-                else -> p
-            }
-        }
-        return if (parts == m.parts) m else m.copy(parts = parts)
-    }
-
-    private fun shrinkResult(p: Part.ToolResult, verb: Verb?, screens: Map<String, Boolean>): Part.ToolResult {
+    private fun shrinkResult(p: Part.ToolResult, verb: Verb?, withScreen: JsonObject?): Part.ToolResult {
         val ways = p.reads.mapNotNull { BY_FORM[it.form] }.toSet()
         val content = when {
             Shrink.Never in ways || verb in REFERENCE_VERBS -> p.content
-            p.callId in screens -> shrinkScreen(p.content)
+            withScreen != null -> JsonObject(withScreen + (SCREEN to JsonPrimitive(OMITTED))).toString()
             Shrink.Interface in ways || verb in INTERFACE_VERBS -> shrinkInterface(p.content)
             verb == Verb.ViewPastScreens -> shrinkRecall(p.content)
             TokenEstimate.of(p.content) > BIG_RESULT_TOKENS -> shrinkRead(p.content)
             else -> p.content
         }
-        return if (content == p.content) p else withObsIds(p, content)
-    }
-
-    /** 缩短的结果指回证据账本里那几条观察。 */
-    private fun withObsIds(p: Part.ToolResult, content: String): Part.ToolResult {
-        val ids = p.reads.map { it.obsId }.distinct()
-        val withIds = if (ids.isEmpty()) content else parse(content)?.let { o ->
-            JsonObject(o + (OBS_IDS to JsonArray(ids.map(::JsonPrimitive)))).toString()
-        } ?: content
-        return p.copy(content = withIds)
+        return if (content == p.content) p else p.copy(content = content)
     }
 
     /** 长字段(长字符串、大数组/对象)换成 [OMITTED_READ],结局字段留着;不是 JSON 的整段换掉。 */
@@ -165,23 +161,6 @@ object HistoryPruner {
             val long = if (v is JsonPrimitive) v.isString && v.content.length > LONG_TEXT else v.toString().length > LONG_TEXT
             if (long && k !in OUTCOME) JsonPrimitive(OMITTED_READ) else v
         }).toString()
-    }
-
-    private fun callVerbs(messages: List<Message>, tools: ToolIndex): Map<String, Verb?> {
-        val verbs = HashMap<String, Verb?>()
-        messages.forEach { m -> m.parts.filterIsInstance<Part.ToolCall>().forEach { verbs[it.id] = tools.verb(it.name) } }
-        return verbs
-    }
-
-    /** 带 screen 对象的工具结果:callId → screen 是不是全量。 */
-    private fun screenResults(messages: List<Message>): Map<String, Boolean> {
-        val out = HashMap<String, Boolean>()
-        messages.forEach { m ->
-            m.parts.filterIsInstance<Part.ToolResult>().filter { "\"$SCREEN\":{" in it.content }.forEach { r ->
-                (parse(r.content)?.get(SCREEN) as? JsonObject)?.let { out[r.callId] = it["full"] == JsonPrimitive(true) }
-            }
-        }
-        return out
     }
 
     private fun shrinkRecall(content: String): String {
@@ -194,23 +173,18 @@ object HistoryPruner {
         return JsonObject(obj + ("screenshots" to small)).toString()
     }
 
-    private fun shrinkScreen(content: String): String {
-        val obj = parse(content) ?: return content
-        return JsonObject(obj + (SCREEN to JsonPrimitive(OMITTED))).toString()
-    }
-
     private fun parse(content: String): JsonObject? = try {
         Json.parseToJsonElement(content) as? JsonObject
     } catch (e: SerializationException) {
         null
     }
 
-    /** 界面状态:元素表和长字段换成 [OMITTED],结局字段留着。 */
+    /** 界面状态:元素表、窗口树和长字段换成 [OMITTED],结局字段留着。 */
     private fun shrinkInterface(content: String): String {
         val obj = parse(content) ?: return content
         val small = obj.mapValues { (k, v) ->
-            val long = v is JsonPrimitive && v.isString && v.content.length > LONG_TEXT
-            if (k == "elements" || (long && k !in OUTCOME)) JsonPrimitive(OMITTED) else v
+            val long = if (v is JsonPrimitive) v.isString && v.content.length > LONG_TEXT else v.toString().length > LONG_TEXT
+            if (k == "elements" || k == ScreenElementTable.KEY || k == "tree" || (long && k !in OUTCOME)) JsonPrimitive(OMITTED) else v
         }
         return JsonObject(small).toString()
     }

@@ -1,5 +1,7 @@
 package com.wangzan101.mika.cap.phone.shell
 
+import com.wangzan101.mika.core.workspace.AtomicFiles
+import com.wangzan101.mika.core.workspace.runCatchingLogged
 import java.io.File
 
 /**
@@ -36,19 +38,23 @@ class AudioMuteLedger(private val file: File?) {
 
     private fun save() {
         val f = file ?: return
-        runCatching {
+        runCatchingLogged("audio mute ledger write") {
             if (modes.isEmpty()) {
                 f.delete()
             } else {
-                val tmp = File(f.parentFile, f.name + ".tmp")
-                tmp.writeText(format(modes))
-                if (!tmp.renameTo(f)) error("rename failed")
+                if (!AtomicFiles.write(f, format(modes), durable = false, move = AtomicFiles.Move.Rename)) error("rename failed")
             }
         }
     }
 
     companion object {
         private val LINE = Regex("""([A-Za-z0-9_.]+(?:@[0-9]+)?) ([a-z_]+)""")
+
+        /**
+         * 静音时写的 PLAY_AUDIO 模式。用 deny 而不是 ignore:ignore 只压声音,App 仍「在播」、仍占音频焦点,
+         * 会抢走前台 App 的声音(#483/#228);deny 让它的音频起不来。测试按这个值核对,不另写字面量。
+         */
+        const val MUTED_MODE = "deny"
 
         /**
          * 恢复时写回的模式。原来明确是 allow/ignore/deny 等的照原样写回;没设置过(解析出 default)的写 allow:
@@ -60,6 +66,11 @@ class AudioMuteLedger(private val file: File?) {
 
         /** `appops get <pkg> PLAY_AUDIO` 的输出:"PLAY_AUDIO: ignore; time=..." → "ignore";"No operations." → null(没设置过)。 */
         fun parseSetMode(output: String): String? = Regex("""PLAY_AUDIO:\s*([a-z_]+)""").find(output)?.groupValues?.get(1)
+
+        /** 回读时区分未设置(默认 allow)与显式的 default。 */
+        internal fun readMode(output: String): String? = parseSetMode(output)
+            ?: Regex("""(?m)^Default mode: ([a-z_]+)$""").find(output)?.groupValues?.get(1)
+            ?: "allow".takeIf { output.trim() == "No operations." }
 
         internal fun format(modes: Map<String, String>): String = modes.entries.joinToString("") { "${it.key} ${it.value}\n" }
 

@@ -12,25 +12,15 @@
     <string name="payment_address">Endereço: %1$s</string>
     <string name="state_on">Ativado</string>
     <string name="state_off">Desativado</string>
-    <string name="state_not_running">Não está em execução</string>
     <string name="stop_summarizing">Resumindo o que foi feito…</string>
-    <string name="notifications_title">Notificações</string>
     <string name="channel_progress">Andamento das tarefas</string>
-    <string name="notif_normal">Normal</string>
+    <string name="channel_computer">Conexão com o computador</string>
     <plurals name="notif_lowered">
         <item quantity="one">%1$d não aparece na tela</item>
         <item quantity="many">%1$d não aparecem na tela</item>
         <item quantity="other">%1$d não aparecem na tela</item>
     </plurals>
     <string name="state_turned_off">Desativado</string>
-    <string name="notif_heads_up">Aparece na tela</string>
-    <string name="notif_quiet">Só na barra</string>
-    <string name="notif_app_on">O Laaper pode enviar notificações</string>
-    <string name="notif_app_off">O Laaper não pode enviar notificações, então você não verá andamento nem alertas</string>
-    <string name="notif_attention_when">Quando você precisa assumir, aprovar ou responder</string>
-    <string name="notif_result_when">Quando uma tarefa termina</string>
-    <string name="notif_progress_when">Enquanto uma tarefa roda, sempre na barra</string>
-    <string name="notif_footer">No Android, só você pode mudar, nas configurações do sistema, se cada tipo de notificação aparece na tela ou faz som. Toque em qualquer item acima para abrir a página de configurações dele. Caminho: Configurações › Apps › Laaper › Notificações</string>
     <string name="channel_result">Resultados de tarefas</string>
     <string name="heads_up_action">Ativar</string>
     <string name="heads_up_title">As notificações “%1$s” não aparecem na tela</string>
@@ -57,6 +47,7 @@
     <string name="turn_on_go">Ativar</string>
     <string name="banner_a11y_not_running">O serviço de acessibilidade não está em execução</string>
     <string name="banner_a11y_not_running_detail">Desative e ative de novo</string>
+    <string name="banner_a11y_restricted_detail">Permita configurações restritas nas informações do app Laaper</string>
     <string name="banner_a11y_locked">O celular não foi desbloqueado desde que ligou, então o serviço de acessibilidade não está em execução</string>
     <string name="banner_a11y_locked_detail">Ele volta quando você desbloquear o celular, sem nada para mudar nas configurações</string>
     <string name="banner_no_model">Nenhum modelo utilizável ainda</string>
@@ -72,6 +63,8 @@
     <string name="explain_a11y_off">Ative o serviço de acessibilidade</string>
     <string name="explain_a11y_off_body">O Laaper usa o serviço de acessibilidade para ler e controlar a própria tela virtual. Encontre o Laaper em Acessibilidade nas configurações do sistema (em alguns celulares fica em “Apps baixados” ou “Serviços instalados”) e ative.</string>
     <string name="explain_a11y_not_running_body">As configurações do sistema mostram o serviço de acessibilidade do Laaper como ativado, mas ele não está realmente em execução (isso costuma acontecer depois que o Laaper é forçado a parar). Desative o Laaper nas configurações de acessibilidade e ative de novo.</string>
+    <string name="explain_a11y_restricted_off_body">Se o Android impedir a ativação do Laaper, abra as informações do app e selecione «Permitir configurações restritas» no menu, se a opção estiver disponível. Depois, volte a Acessibilidade e ative o Laaper.</string>
+    <string name="explain_a11y_restricted_body">O Android pode impedir que apps instalados fora de uma loja se conectem à acessibilidade até que as configurações restritas sejam permitidas. Abra as informações do Laaper, abra o menu e escolha «Permitir configurações restritas», se disponível. Depois, desative o Laaper e ative-o novamente em Acessibilidade.</string>
     <string name="explain_no_model">Adicione um modelo</string>
     <string name="explain_no_model_body">O Laaper precisa de um modelo de linguagem grande com chamada de ferramentas para pensar e agir. Basta digitar a URL do provedor, o nome do modelo e uma chave de API.</string>
     <string name="explain_focus">Recomendado Android 14 ou superior</string>

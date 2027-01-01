@@ -1,52 +1,133 @@
 package com.wangzan101.mika.core.remote
 
 import com.wangzan101.mika.core.device.DeviceAccess
-import com.wangzan101.mika.core.mcp.McpRpc
-import com.wangzan101.mika.core.mcp.McpTaskTools
+import com.wangzan101.mika.core.model.takeWhole
+import com.wangzan101.mika.core.self.AccessOrigin
+import com.wangzan101.mika.core.self.OriginAccessPolicy
+import com.wangzan101.mika.core.self.OriginCapabilitySet
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.net.InetAddress
 
 /**
- * 已认证连接共用的协议入口。调用方先完成各自的认证:局域网由 RemoteAccess,出站隧道由已配对的 HTTPS 网关。
- * 不监听、不发网络请求、不判定来源可信度;两种传输共用任务用例与近期活动。
- * 手机屏幕能力(读锁屏状态、唤醒、解锁)由调用方逐个请求决定给不给:不给时这些工具和端点根本不出现,
- * 而不是出现了再拒绝。经网关来的请求默认不给,见 docs/dev/remote-mcp.md。
+ * 和任务 API 挂在同一道门后的另一种协议入口(电脑用的 MCP,实现在 core/mcp)。remote 只按 [path] 转交,不认识协议本身;
+ * 交给它的任务服务和手机工具与任务 API 用的是同一份。
  */
-class RemoteEndpoints(tasks: RemoteTasks, private val serverVersion: String, private val clock: () -> Long = System::currentTimeMillis,
-    device: DeviceAccess? = null) {
-    private val service = RemoteTaskService(tasks)
+interface ProtocolEndpoint {
+    val path: String
+    /** 门口([RemoteAccess])拒绝这条路径上的请求时,按这种协议的格式回错误。 */
+    fun rejected(status: Int, message: String, headers: Map<String, String>): HttpResponse
+    /** [desk]:别的 AI 交来的话进对话前台的那条路(手机没接时为 null);[onClient]:对方报上的客户端名,记进近期连接。 */
+    fun handle(
+        req: HttpRequest, service: RemoteTaskService, phone: PhoneTools, desk: ExternalDesk?, serverVersion: String, onClient: (String?) -> Unit,
+    ): HttpResponse
+}
+
+/**
+ * HTTP 与 MCP 每次请求都从同一个已认证归属构造任务服务,避免某条协议路径绕过任务、文件或导出权限。
+ * 只读 Web 控制台([RemoteCompanion])与任务 API 并列,同样走这里的认证入口。
+ */
+class RemoteEndpoints(
+    private val tasks: RemoteTasks,
+    private val serverVersion: String,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val device: DeviceAccess? = null,
+    private val history: RemoteHistory? = null,
+    private val records: RunExportSource? = null,
+    private val calls: com.wangzan101.mika.core.calls.PhoneCallPort? = null,
+    private val companion: RemoteCompanion? = null,
+    /** 远程任务记录:电脑开的每个任务记一条(经哪条路、从哪来、要做什么)。 */
+    private val log: RemoteTaskLog? = null,
+    /** 小应用（设计稿 §13）：每次请求现取，总开关关着时给 null，mika_miniapp_* 工具就都不出现。 */
+    private val miniapps: () -> com.wangzan101.mika.core.miniapp.MiniAppPort? = { null },
+    /** 装一个 .mikaapp（和导入页同一条路）；为 null 时没有 mika_miniapp_import。 */
+    private val miniappInstall: (suspend (com.wangzan101.mika.core.miniapp.PackageContent) -> com.wangzan101.mika.core.miniapp.InstallResult)? = null,
+    /** 并列的 MCP 入口;为 null 时只有任务 API。 */
+    private val protocol: ProtocolEndpoint? = null,
+    /** 别的 AI 经 MCP 交来的话进对话前台;为 null 时 MCP 是旧的任务工具。 */
+    private val desk: ExternalDesk? = null,
+    /** 凭访问令牌连进来的 AI 记在这(让 AI 用 Mika 页列出来);为 null 时不记。 */
+    private val tokenClients: TokenClients? = null,
+    private val access: () -> OriginCapabilitySet = { OriginAccessPolicy.DEFAULTS.getValue(AccessOrigin.ExternalMcp) },
+) {
+    private val companionApi = companion?.let(::CompanionApi)
     private val clients = LinkedHashMap<String, Long>()
+    /** 每个客户端([HttpRequest.connection])最近报过的名字:老一代 MCP 只在握手时报,之后的请求靠它认回来。 */
+    private val names = LinkedHashMap<String, String>()
     private val mutable = MutableStateFlow(RemoteActivity())
     val activity = mutable.asStateFlow()
 
-    /** 一套协议入口:任务 API 加 MCP。两套只差带不带手机屏幕能力,任务服务和近期活动共用。 */
-    private inner class Surface(device: DeviceAccess?) {
-        val api = RemoteTaskApi(service, serverVersion, device)
-        val rpc = McpRpc(McpTaskTools(service, device), serverVersion) { remote, name -> seen(remote, name) }
-    }
-    private val withDevice = Surface(device)
-    private val tasksOnly = if (device == null) withDevice else Surface(null)
-
-    /** [deviceAccess] 为 false 时这次请求看不到唤醒、解锁和锁屏状态。 */
     fun handle(req: HttpRequest, deviceAccess: Boolean = true): HttpResponse {
-        val surface = if (deviceAccess) withDevice else tasksOnly
-        if (req.path == McpRpc.PATH) return surface.rpc.handle(req)
+        // Relay adapters do not carry the phone's bearer token. They still get one isolated task namespace,
+        // never the internal unscoped view.
+        val owner = req.accessOwner ?: "relay"
+        val grants = access()
+        val controlled = deviceAccess && grants.phoneControl
+        val scopedTasks = tasks.scope(owner).let { scoped ->
+            log?.let { RemoteTaskLog.origin(req).let { (via, from) -> LoggedRemoteTasks(scoped, it, via, from) } } ?: scoped
+        }
+        val service = RemoteTaskService(scopedTasks.restrictedBy(grants), records = records?.scope(owner))
+        // 亮屏/通话/小应用:MCP 工具和 HTTP 接口用同一份
+        val phone = PhoneTools(device.takeIf { controlled }, calls.takeIf { controlled }, miniapps(), miniappInstall)
+        if (protocol != null && req.path == protocol.path) return protocol.handle(req, service, phone, desk?.restrictedBy(grants), serverVersion) { seen(req, it) }
         if (req.path == RemoteTaskApi.ROOT || req.path.startsWith("${RemoteTaskApi.ROOT}/")) {
-            seen(req.remote, req.header("x-mika-client")?.take(64))
-            return surface.api.handle(req)
+            seen(req, req.header("x-mika-client")?.takeWhole(64))
+            if (companionApi != null && CompanionApi.owns(req.path)) return companionApi.handle(req)
+            val api = RemoteTaskApi(service, serverVersion, device.takeIf { controlled }, history, companion = companion != null, phone = phone)
+            return api.handle(req)
         }
         return RemoteTaskApi.error(404, "not_found", "No such endpoint")
     }
 
-    private fun seen(remote: InetAddress, name: String?) {
+    /** 近期连接按 [HttpRequest.connection] 记:优先认独立令牌,否则按来源和 User-Agent 区分。 */
+    private fun seen(req: HttpRequest, name: String?) {
         val now = clock()
-        synchronized(this) {
-            val who = remote.hostAddress ?: "?"
-            val key = if (name != null) "$who|$name" else clients.keys.lastOrNull { it.startsWith("$who|") } ?: "$who|"
+        val known = synchronized(this) {
+            val conn = req.connection
+            if (name != null) { names.remove(conn); names[conn] = name; if (names.size > 256) names.keys.firstOrNull()?.let(names::remove) }
+            val known = name ?: names[conn]
+            val key = req.grantKey ?: "$conn|${known.orEmpty()}"
             clients.remove(key); clients[key] = now
             clients.entries.removeAll { now - it.value > RemoteHost.RECENT_MS }
             mutable.value = RemoteActivity(clients.size, now)
+            known
+        }
+        // 凭令牌来的(网页版 AI 的授权另有记录)记进「已接入的 AI」:自己的令牌按令牌记;
+        // 共用令牌、USB 的按名字记,名字还不知道的(手机重启后对方没再握手)这次不记
+        if (req.accessClient == null && req.accessOwner != null)
+            // 自己的令牌本身就认得是哪个 AI:只用这次请求自己报的名字,不拿同一来源猜的名字覆盖它记下的
+            tokenClients?.seen(if (req.accessGrant != null) name else known, RemoteTaskLog.origin(req).first, req.accessGrant,
+                usb = req.accessOwner == RemoteOwnership.USB)
+    }
+}
+
+// 在协议分流前按本次请求的授权收窄已按令牌隔离的任务和附件，不影响查看进度、取消任务。
+internal fun RemoteTasks.restrictedBy(grants: OriginCapabilitySet): RemoteTasks {
+    if (grants.normalTasks && grants.fileAccess) return this
+    val source = this
+    return object : RemoteTasks by source {
+        override val fileAccess get() = source.fileAccess.takeIf { grants.fileAccess }
+        override fun start(goal: String, conversation: String?, requestId: String?, attachments: List<String>): StartOutcome {
+            if (!grants.normalTasks) return StartOutcome.Refused("External tasks are disabled.")
+            if (!grants.fileAccess && attachments.isNotEmpty()) return StartOutcome.Refused("File access is disabled.")
+            return source.start(goal, conversation, requestId, attachments)
+        }
+    }
+}
+
+internal fun ExternalDesk.restrictedBy(grants: OriginCapabilitySet): ExternalDesk {
+    if (grants.normalTasks && grants.fileAccess) return this
+    val source = this
+    return object : ExternalDesk by source {
+        override val uploads get() = source.uploads.takeIf { grants.fileAccess }
+        override suspend fun send(caller: ExternalDesk.Caller, text: String, conversation: String?, new: Boolean,
+            attachments: List<String>, waitMs: Long): ExternalDesk.Reply {
+            if (!grants.normalTasks) throw ExternalDesk.Refused("External tasks are disabled.")
+            if (!grants.fileAccess && attachments.isNotEmpty()) throw ExternalDesk.Refused("File access is disabled.")
+            return source.send(caller, text, conversation, new, attachments, waitMs)
+        }
+        override fun file(conversation: String, id: String, offset: Long): ExternalDesk.FileChunk {
+            if (!grants.fileAccess) throw ExternalDesk.Refused("File access is disabled.")
+            return source.file(conversation, id, offset)
         }
     }
 }

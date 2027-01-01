@@ -39,6 +39,20 @@ class RemoteTaskServiceTest {
         assertEquals(1, tasks.cancelled.size)
     }
 
+    @Test fun ownerApprovalIsPrivateAndRequiresPhone() {
+        val task = service.start("change settings")
+        val state = TaskState.WaitingInput("private change", listOf("Confirm"), ownerOnly = true)
+        tasks.set(task.id, state)
+        val view = RemoteStatus.describe(service.get(task.id))
+        assertEquals(RemoteStatus.WAITING_ON_PHONE, RemoteStatus.of(state))
+        assertEquals("false", view["answerable"].toString())
+        assertFalse(view.containsKey("question"))
+        assertFalse(view.containsKey("options"))
+        assertNull(RemoteRunningView.of("conversation", task.goal, state).question)
+        assertTrue(runCatching { service.answer(task.id, "yes") }.exceptionOrNull() is RemoteTaskError.NeedsPhone)
+        assertTrue(tasks.answers.isEmpty())
+    }
+
     @Test fun cannotAnswerPhoneTakeoverOrAQuestionThatClosed() {
         val task = service.start("do a task")
         tasks.set(task.id, TaskState.WaitingTakeover("payment", "Use the phone"))
@@ -114,8 +128,8 @@ class RemoteTaskServiceTest {
         val task = service.start("read")
         val states = listOf(null, TaskState.Idle, TaskState.WaitingInput("Which one?"),
             TaskState.WaitingTakeover("payment", "Use the phone"),
-            TaskState.WaitingConfirmation(com.wangzan101.mika.core.gate.ConfirmationRequest(
-                com.wangzan101.mika.core.risk.IrrevAction.order, "Shop", "item", "$25", "shop")),
+            TaskState.WaitingConfirmation(com.wangzan101.mika.core.safety.gate.ConfirmationRequest(
+                com.wangzan101.mika.core.safety.gate.IrrevAction.order, "Shop", "item", "$25", "shop")),
             TaskState.Held(com.wangzan101.mika.core.agent.GateReason("paused")),
             TaskState.Succeeded("done"), TaskState.Failed("failed", com.wangzan101.mika.core.agent.FailKind.Environment), TaskState.Cancelled)
         for (state in states) {

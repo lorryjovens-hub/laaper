@@ -1,6 +1,7 @@
 package com.wangzan101.mika.voice
 
-import com.wangzan101.mika.core.model.ListedModel
+import com.wangzan101.mika.core.model.ProviderRequestHeaders
+import com.wangzan101.mika.settings.ProviderStore
 import com.wangzan101.mika.core.model.ModelError
 import com.wangzan101.mika.settings.Provider
 import com.wangzan101.mika.settings.ProviderConfig
@@ -26,6 +27,39 @@ class TranscriberTest {
 
     private val wav = Wav.silence(100)
 
+    @Test fun transcriberStripsCustomHeadersOnlyWhenLeavingOrigin() = runBlocking {
+        val p = provider(ProviderConfig.Kind.OpenAiCompat, "/v1")
+        MockWebServer().use { other ->
+            server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", server.url("/same")))
+            server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", other.url("/next")))
+            other.enqueue(MockResponse().setBody("""{"text":"ok"}"""))
+            val headers = ProviderRequestHeaders(p.baseUrl, emptyMap(), mapOf(
+                "user-agent" to "private-agent", "X-Private" to "{{apiKey}}", "authorization" to "Custom {{apiKey}}",
+            ))
+            Transcriber(ProviderStore.modelHttp, headers).transcribe(
+                p, "secret", "whisper-1", TranscribeMethod.AudioTranscriptions, wav, null,
+            )
+            repeat(2) {
+                val request = server.takeRequest()
+                assertEquals("secret", request.getHeader("X-Private"))
+                assertEquals(listOf("Custom secret"), request.headers.values("Authorization"))
+            }
+            val redirected = other.takeRequest()
+            assertEquals(null, redirected.getHeader("X-Private"))
+            assertEquals(null, redirected.getHeader("Authorization"))
+            assertFalse(redirected.getHeader("User-Agent") == "private-agent")
+        }
+    }
+
+    /** 转写不再按 ttsModels 标记或模型名拒绝:旧标记只作为序列化遗留数据保留,不影响运行时。 */
+    @Test fun transcriptionHonorsNoTtsMarkingOrNameFilter() = runBlocking {
+        val p = provider(ProviderConfig.Kind.OpenAiCompat, "/v1").copy(ttsModels = setOf("custom"))
+        server.enqueue(MockResponse().setBody("""{"text":"识别成功"}"""))
+        val out = t.transcribe(p, null, "custom", TranscribeMethod.AudioTranscriptions, wav, null)
+        assertEquals("识别成功", out)
+        assertEquals(1, server.requestCount)
+    }
+
     @Test
     fun audioTranscriptionsSendsMultipart() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"text":"你好"}"""))
@@ -38,6 +72,23 @@ class TranscriberTest {
         assertTrue(body.contains("whisper-1"))
         assertTrue(body.contains("name=\"language\""))
         assertEquals("你好", out)
+    }
+
+    @Test
+    fun languageFieldFollowsTheModelFamily() {
+        assertEquals("languages[]", Transcriber.languageField("gpt-transcribe"))
+        assertEquals("languages[]", Transcriber.languageField("gpt-transcribe-2027-01-01"))
+        assertEquals("language", Transcriber.languageField("whisper-1"))
+        assertEquals("language", Transcriber.languageField("FunAudioLLM/SenseVoiceSmall"))
+    }
+
+    @Test
+    fun gptTranscribeSendsLanguagesInsteadOfLanguage() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"text":"你好"}"""))
+        t.transcribe(provider(ProviderConfig.Kind.OpenAiCompat, "/v1"), "k", "gpt-transcribe", TranscribeMethod.AudioTranscriptions, wav, "zh")
+        val body = server.takeRequest().body.readUtf8()
+        assertTrue(body.contains("name=\"languages[]\""))
+        assertTrue(!body.contains("name=\"language\""))
     }
 
     @Test
@@ -62,12 +113,11 @@ class TranscriberTest {
     }
 
     @Test
-    fun detectFallsBackToChatAudio() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(404).setBody("not found"))
-        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":""}}]}"""))
-        val m = t.detect(provider(ProviderConfig.Kind.OpenAiCompat, "/v1"), "k", "m")
-        assertEquals(TranscribeMethod.ChatInputAudio, m)
-        assertEquals(2, server.requestCount)
+    fun geminiInlineBaseUrlEndingInV1betaIsNotDoubled() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}"""))
+        val out = t.transcribe(provider(ProviderConfig.Kind.Gemini, "/v1beta"), "k", "gemini-x", TranscribeMethod.GeminiInline, wav, null)
+        assertEquals("/v1beta/models/gemini-x:generateContent", server.takeRequest().path)
+        assertEquals("hello", out)
     }
 
     @Test
@@ -91,46 +141,12 @@ class TranscriberTest {
     }
 
     @Test
-    fun detectTriesAudioOnlyLast() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(404).setBody("not found"))
-        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"The provided URL does not appear to be valid."}}"""))
-        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"this task does not support this input"}}"""))
-        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"嗯。"}}]}"""))
-        val m = t.detect(provider(ProviderConfig.Kind.OpenAiCompat, "/v1"), "k", "m")
-        assertEquals(TranscribeMethod.ChatInputAudioOnly, m)
-        assertEquals(4, server.requestCount)
-        // 依次试过:转写接口(multipart)、对话接口带音频、对话接口带 data URI
-        val first = server.takeRequest().body.readUtf8()
-        assertTrue(first, "name=\"model\"" in first)
-        val second = server.takeRequest().body.readUtf8()
-        assertTrue(second, "\"input_audio\"" in second && "data:audio" !in second)
-        val third = server.takeRequest().body.readUtf8()
-        assertTrue(third, "data:audio/wav;base64," in third)
-        // 最后一种:只发音频、不带指令
-        val last = server.takeRequest().body.readUtf8()
-        assertFalse(last, "\"type\":\"text\"" in last)
-        assertTrue(last, "\"input_audio\"" in last)
-    }
-
-    @Test
     fun chatInputAudioSendsRawBase64() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"x"}}]}"""))
         t.transcribe(provider(ProviderConfig.Kind.OpenAiCompat, "/v1"), "k", "m", TranscribeMethod.ChatInputAudio, wav, null)
         val body = server.takeRequest().body.readUtf8()
         assertTrue(body, "\"input_audio\"" in body)
         assertFalse(body, body.contains("data:audio"))
-    }
-
-    @Test
-    fun detectTriesDataUriWhenRawBase64IsRejected() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(404).setBody("not found"))
-        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"format is empty","code":"UNSUPPORTED_FORMAT"}}"""))
-        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":""}}]}"""))
-        val m = t.detect(provider(ProviderConfig.Kind.OpenAiCompat, "/v1"), "k", "m")
-        assertEquals(TranscribeMethod.ChatInputAudioUri, m)
-        assertEquals(3, server.requestCount)
-        server.takeRequest(); server.takeRequest()
-        assertTrue(server.takeRequest().body.readUtf8().contains("data:audio/wav;base64,"))
     }
 
     @Test
@@ -142,26 +158,5 @@ class TranscriberTest {
         } catch (e: ModelError) {
             assertTrue(e is ModelError.Auth)
         }
-    }
-
-    @Test
-    fun detectStopsOnKeyError() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(401).setBody("{}"))
-        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"x"}}]}"""))
-        try {
-            t.detect(provider(ProviderConfig.Kind.OpenAiCompat, "/v1"), "k", "m")
-            fail()
-        } catch (e: ModelError) {
-            assertTrue(e is ModelError.Auth)
-        }
-        assertEquals(1, server.requestCount)
-    }
-
-    @Test
-    fun looksLikeSpeech() {
-        listOf("whisper-1", "qwen3-asr-flash", "gpt-4o-transcribe", "paraformer-v2").forEach {
-            assertTrue(it, Transcriber.looksLikeSpeech(ListedModel(it)))
-        }
-        listOf("qwen3-max", "gpt-4o").forEach { assertFalse(it, Transcriber.looksLikeSpeech(ListedModel(it))) }
     }
 }

@@ -2,6 +2,7 @@ package com.wangzan101.mika.capsule
 
 import com.wangzan101.mika.cap.phone.a11y.OverlayArea
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class CapsuleDockTest {
@@ -48,6 +49,14 @@ class CapsuleDockTest {
         assertEquals(400, CapsuleDocking.dragX(400, area, 200))
     }
 
+    @Test fun tuckedBallStartsAtThePhysicalEdge() {
+        // 从半圆拖出来的一颗贴着实边(看得见的从 0 起、到 1000 为止),之后从这儿跟手
+        assertEquals(-10, CapsuleDocking.tuckedX(DockSide.Left, area, 56))
+        assertEquals(1010 - 56, CapsuleDocking.tuckedX(DockSide.Right, area, 56))
+        assertEquals(-10, CapsuleDocking.dragX(CapsuleDocking.tuckedX(DockSide.Left, area, 56) - 400, area, 56))
+        assertEquals(1010 - 56, CapsuleDocking.dragX(CapsuleDocking.tuckedX(DockSide.Right, area, 56) + 400, area, 56))
+    }
+
     @Test fun releaseSnapsToTheNearestSide() {
         assertEquals(CapsuleDock(DockSide.Left, 0f), CapsuleDocking.release(250, 90, 200, 100, area))
         assertEquals(DockSide.Right, CapsuleDocking.release(450, 500, 200, 100, area).side)
@@ -68,6 +77,41 @@ class CapsuleDockTest {
         assertEquals(area, area.above(null, 20, 10))
         // 输入法比可摆范围还高:不越过顶
         assertEquals(area.top, area.above(10, 20, 10).bottom)
+    }
+
+    @Test fun keyboardDragSavesTheReleaseHeightInTheFullArea() {
+        val up = area.above(1200, gap = 20, room = 10)
+        val releaseY = 900
+        val dock = CapsuleDocking.release(450, releaseY, 200, 100, up, fractionArea = area)
+
+        // 松手比例按完整区域记;贴边动画结束后的 place 仍还原到松手高度,无动画直接 place 也一样
+        assertEquals((releaseY - area.top) / (area.bottom - area.top - 100).toFloat(), dock.fraction, 0.0001f)
+        assertEquals(releaseY, CapsuleDocking.y(dock.fraction, area, 100))
+        assertEquals(releaseY, CapsuleDocking.fitY(CapsuleDocking.y(dock.fraction, area, 100), up, 100))
+        // 输入法收起后仍回这个高度
+        assertEquals(releaseY, CapsuleDocking.fitY(CapsuleDocking.y(dock.fraction, area, 100), area, 100))
+
+        // 转屏仍使用同一个完整区域比例,再按新方向的输入法范围夹住
+        val landscape = DockArea.of(OverlayArea(2000, 1000, insetLeft = 80, insetTop = 40), margin = 30, gap = 20, room = 10)
+        val landscapeUp = landscape.above(600, gap = 20, room = 10)
+        val rotatedY = CapsuleDocking.y(dock.fraction, landscape, 100)
+        assertEquals(rotatedY, CapsuleDocking.fitY(rotatedY, landscapeUp, 100))
+    }
+
+    @Test fun cardKeepsTheTallestImeOfThisRound() {
+        val jump = 300
+        // 输入法弹出:上边 1200,记下来
+        assertEquals(1200, CapsuleDocking.tallestImeTop(null, 1200, jump))
+        // 打拼音多出一行候选(键盘变高,上边到了 1120):马上跟,卡片不留在输入法后面
+        assertEquals(1120, CapsuleDocking.tallestImeTop(1200, 1120, jump))
+        // 候选行收回去(上边回到 1200):只矮了一行,不跟
+        assertEquals(1120, CapsuleDocking.tallestImeTop(1120, 1200, jump))
+        // 换成旁边高一点的输入法(矮不到一个门槛):也不跟
+        assertEquals(1120, CapsuleDocking.tallestImeTop(1120, 1400, jump))
+        // 换成表情面板再换回来这种一下矮很多:跟,卡片还原
+        assertEquals(1500, CapsuleDocking.tallestImeTop(1120, 1500, jump))
+        // 收起:清掉,下次弹出重新记
+        assertNull(CapsuleDocking.tallestImeTop(1500, null, jump))
     }
 
     // ---------- 卡片 ----------

@@ -24,7 +24,6 @@ import com.wangzan101.mika.core.model.ChatModel
 import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.ToolSpec
-import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.task.ScriptedModel
 import com.wangzan101.mika.task.SteerState
 import com.wangzan101.mika.task.TaskEnvironment
@@ -42,6 +41,9 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import com.wangzan101.mika.chat.ui.draft
+import com.wangzan101.mika.settings.ui.models.edit
+import com.wangzan101.mika.settings.ui.models.use
 
 /** 真实对话页与任务服务;脚本模型延迟取消收尾,让消息稳定停在尚未交给模型的阶段。 */
 @RunWith(AndroidJUnit4::class)
@@ -54,14 +56,10 @@ class SteerEditingDeviceTest {
     private val script = ScriptedModel()
     private val release = CompletableDeferred<Unit>()
     private val first = AtomicBoolean(true)
-    private var priorParallel = false
     private lateinit var conversation: String
 
     @Before fun setUp() {
         check(pollUntil(10_000) { true.takeIf { !vm.busy() && !app.taskState.busy.value } } != null)
-        val flags = FeatureFlags.get(context)
-        priorParallel = flags.speedFlags().parallelTasks
-        flags.setSpeed(flags.speedFlags().copy(parallelTasks = false))
         val model = object : ChatModel {
             override val capabilities = script.capabilities
             override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
@@ -93,7 +91,6 @@ class SteerEditingDeviceTest {
         release.complete(Unit)
         if (::conversation.isInitialized) app.taskState.run(conversation)?.let { TaskService.cancel(context, it.key) }
         pollUntil(15_000) { true.takeIf { !app.taskState.busy.value && app.taskState.summarizing.value.isEmpty() } }
-        FeatureFlags.get(context).let { it.setSpeed(it.speedFlags().copy(parallelTasks = priorParallel)) }
         app.tasks.evalHooks.reset()
         app.tasks.modelFactory = TaskEnvironment.defaultModelFactory
         app.tasks.lightModelFactory = TaskEnvironment.defaultLightModelFactory
@@ -101,11 +98,10 @@ class SteerEditingDeviceTest {
     }
 
     @Test fun withdrawalRemovesOnlyThatMessageBeforeModelPickup() {
-        send("请核对今天的资料")
-        script.awaitCall()
+        startDirectTask()
         val runId = app.taskState.run(conversation)!!.key
-        send("撤回这条补充")
-        send("保留这条补充")
+        steer("撤回这条补充")
+        steer("保留这条补充")
         compose.waitUntil(5_000) { vm.ui.value.exchanges.single().steers.size == 2 && vm.ui.value.exchanges.single().steers.all { it.state == SteerState.Received } }
         val (withdraw, keep) = vm.ui.value.exchanges.single().steers
         openSteer(withdraw.id)
@@ -126,25 +122,24 @@ class SteerEditingDeviceTest {
     }
 
     @Test fun editRestoresTheQuoteAndProcessedMessagesHaveNoEditActions() {
-        send("请核对今天的资料")
-        script.awaitCall()
+        startDirectTask()
         val runId = app.taskState.run(conversation)!!.key
         compose.onNodeWithTag("message-u0").performTouchInput { longClick() }
         compose.onNodeWithTag("message-menu-quote").performClick()
         waitMenuClosed()
-        send("顺便整理总结")
+        steer("顺便整理总结")
         compose.waitUntil(5_000) { vm.ui.value.exchanges.single().steers.singleOrNull()?.state == SteerState.Received }
         val old = vm.ui.value.exchanges.single().steers.single()
         openSteer(old.id)
         compose.onNodeWithTag("message-menu-edit").performClick()
         waitMenuClosed()
         compose.onNodeWithTag("composer-field").assertTextEquals("顺便整理总结")
-        compose.onNodeWithTag("quote-chip").assertExists()
-        assertEquals(QuoteMessage.Quote(QuoteMessage.From.You, "请核对今天的资料"), vm.ui.value.quote)
+        compose.onNodeWithTag("quote-item-0").assertExists()
+        assertEquals(QuoteMessage.Quotes(QuoteMessage.From.You, listOf(QuoteMessage.AnnotatedQuote("请核对今天的资料"))), vm.ui.value.quote)
         compose.onNodeWithTag("message-m0-${old.id}").assertDoesNotExist()
         shot("edit-draft")
         compose.onNodeWithTag("composer-field").performTextClearance()
-        send("只整理一句总结")
+        steer("只整理一句总结")
         compose.waitUntil(5_000) { vm.ui.value.exchanges.single().steers.last().state == SteerState.Received }
         release.complete(Unit)
         val next = script.awaitCall().messages.toString()
@@ -177,7 +172,13 @@ class SteerEditingDeviceTest {
         assertTrue(script.awaitCall().messages.toString().contains("电脑追加的要求"))
     }
 
-    private fun send(text: String) {
+    private fun startDirectTask() {
+        TaskService.start(context, "请核对今天的资料", conversation)
+        script.awaitCall()
+        compose.waitUntil(5_000) { vm.ui.value.composer == com.wangzan101.mika.chat.ui.ComposerMode.Busy }
+    }
+
+    private fun steer(text: String) {
         compose.onNodeWithTag("composer-field").performTextInput(text)
         compose.onNodeWithContentDescription("发送").assertIsEnabled().performClick()
     }

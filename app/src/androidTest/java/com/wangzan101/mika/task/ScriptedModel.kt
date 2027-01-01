@@ -8,8 +8,6 @@ import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.ToolSpec
-import com.wangzan101.mika.core.prompt.Prompts
-import com.wangzan101.mika.core.verify.Verifier
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -19,36 +17,32 @@ import java.util.concurrent.atomic.AtomicInteger
 class ScriptedModel : ChatModel {
     class Call(val number: Int, val messages: List<Message>)
 
-    override val capabilities = Capabilities(toolCalls = true, vision = false, contextTokens = 64_000, reasoning = false)
+    // 窗口给足:这里测的是任务流程,不测压缩;64K 时工具说明加上整屏读取会越过压缩触发点,连最新的读屏也被裁掉
+    override val capabilities = Capabilities(toolCalls = true, vision = false, contextTokens = 128_000, reasoning = false)
     private val calls = Channel<Call>(Channel.UNLIMITED)
     private val replies = Channel<List<Part>>(Channel.UNLIMITED)
     private val n = AtomicInteger()
-    /** 收到的完成前核查请求次数。 */
-    val verifierRequests = AtomicInteger()
     /** 停止后写交代的请求次数;回 [stopSummary](默认空白,交代按记录直接拼),不占脚本也不计次。 */
     val summaryRequests = AtomicInteger()
     @Volatile var stopSummary: String = ""
-    /** 核查的固定回答;默认通过。 */
-    @Volatile var verdict: String = PASS
     /**
      * 从界面发起的任务在提议第一个工具调用时,会另问一次模型「用户是在讨论、要读还是要操作」;没配轻量模型时问的就是这个模型。
-     * 设了它,这一问固定这样回答(ACT / READ / DISCUSS),不占脚本也不计次;为 null 时这一问和别的调用一样要测试来喂。
+     * 默认固定回答 ACT(测试脚本都是操作任务),不占脚本也不计次;要测别的判断时改成 READ / DISCUSS,
+     * 设为 null 时这一问和别的调用一样要测试来喂。
      */
-    @Volatile var intent: String? = null
+    @Volatile var intent: String? = "ACT"
 
     override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
-        // 回答交出前的核查:固定回答,不占脚本也不计次
-        if (system == Verifier.PROMPT) {
-            verifierRequests.incrementAndGet()
-            return ModelReply(listOf(Part.Text(verdict)), StopReason.EndTurn, null)
+        // 后台另问的一次(起标题、写交代、判意图、判分、任务阶段……)不占脚本,见 [SideCalls]
+        if (!SideCalls.isMain(system)) {
+            fun text(t: String) = ModelReply(listOf(Part.Text(t)), StopReason.EndTurn, null)
+            when {
+                SideCalls.isRole(system, "stop_summary") -> { summaryRequests.incrementAndGet(); return text(stopSummary) }
+                // intent 设为 null 时判意图那一问交给测试来喂
+                SideCalls.isRole(system, "intent_gate") -> intent?.let { return text(it) }
+                else -> return text(SideCalls.reply(system))
+            }
         }
-        if (system == SUMMARY_PROMPT) {
-            summaryRequests.incrementAndGet()
-            return ModelReply(listOf(Part.Text(stopSummary)), StopReason.EndTurn, null)
-        }
-        // 给新对话起标题:固定回答,不占脚本也不计次
-        if (system == TITLE_PROMPT) return ModelReply(listOf(Part.Text("测试对话")), StopReason.EndTurn, null)
-        intent?.let { if (system == INTENT_PROMPT) return ModelReply(listOf(Part.Text(it)), StopReason.EndTurn, null) }
         calls.send(Call(n.incrementAndGet(), messages))
         val parts = replies.receive()
         return ModelReply(parts, if (parts.any { it is Part.ToolCall }) StopReason.ToolUse else StopReason.EndTurn, null)
@@ -58,16 +52,8 @@ class ScriptedModel : ChatModel {
     fun feed(name: String, args: String = "{}", say: String? = null) =
         replies.trySend(listOfNotNull(say?.let { Part.Text(it) }, Part.ToolCall("c${n.get()}", name, args)))
 
-    /** 不带调用的回复:交给用户的最终回答,任务就此结束(核对没对上时会被退回一次)。 */
+    /** 不带调用的回复:交给用户的最终回答,任务就此结束。 */
     fun answer(text: String) = replies.trySend(listOf(Part.Text(text)))
-
-    companion object {
-        private val INTENT_PROMPT by lazy { Prompts.role("intent_gate") }
-        private val SUMMARY_PROMPT by lazy { Prompts.role("stop_summary") }
-        private val TITLE_PROMPT by lazy { Prompts.role("conversation_title") }
-        const val PASS = """{"checks": [{"criterion": "屏幕上显示了要的结果", "status": "met", "quote": null}], "verdict": "pass", "reason": "脚本"}"""
-        const val CANNOT_VERIFY = """{"checks": [{"criterion": "屏幕上显示了要的结果", "status": "unknown", "quote": null}], "verdict": "cannot_verify", "reason": "脚本:看不到结果"}"""
-    }
 
     fun awaitCall(): Call = runBlocking {
         withTimeoutOrNull(30_000) { calls.receive() } ?: error("model not called; task state ${DeviceTaskState.state.value}")

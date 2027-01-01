@@ -10,23 +10,13 @@
     <string name="payment_address">Alamat: %1$s</string>
     <string name="state_on">Aktif</string>
     <string name="state_off">Nonaktif</string>
-    <string name="state_not_running">Tidak berjalan</string>
     <string name="stop_summarizing">Merangkum apa yang sudah dikerjakan…</string>
-    <string name="notifications_title">Notifikasi</string>
     <string name="channel_progress">Kemajuan tugas</string>
-    <string name="notif_normal">Normal</string>
+    <string name="channel_computer">Koneksi komputer</string>
     <plurals name="notif_lowered">
         <item quantity="other">%1$d tidak akan muncul di layar</item>
     </plurals>
     <string name="state_turned_off">Nonaktif</string>
-    <string name="notif_heads_up">Muncul di layar</string>
-    <string name="notif_quiet">Hanya di panel</string>
-    <string name="notif_app_on">Laaper boleh mengirim notifikasi</string>
-    <string name="notif_app_off">Laaper tidak boleh mengirim notifikasi, jadi Anda tidak akan melihat kemajuan atau peringatan</string>
-    <string name="notif_attention_when">Saat Anda perlu mengambil alih, menyetujui, atau menjawab</string>
-    <string name="notif_result_when">Saat tugas selesai</string>
-    <string name="notif_progress_when">Selama tugas berjalan, selalu di panel notifikasi</string>
-    <string name="notif_footer">Di Android, hanya Anda yang bisa mengubah apakah tiap jenis notifikasi muncul di layar atau berbunyi, lewat setelan sistem. Ketuk item di atas untuk membuka halaman setelannya. Jalur: Pengaturan › Aplikasi › Laaper › Notifikasi</string>
     <string name="channel_result">Hasil tugas</string>
     <string name="heads_up_action">Aktifkan</string>
     <string name="heads_up_title">Notifikasi “%1$s” tidak akan muncul di layar</string>
@@ -53,6 +43,7 @@
     <string name="turn_on_go">Aktifkan</string>
     <string name="banner_a11y_not_running">Layanan aksesibilitas tidak berjalan</string>
     <string name="banner_a11y_not_running_detail">Matikan lalu aktifkan lagi</string>
+    <string name="banner_a11y_restricted_detail">Izinkan setelan dibatasi di info aplikasi Laaper</string>
     <string name="banner_a11y_locked">Ponsel belum dibuka kuncinya sejak dinyalakan, jadi layanan aksesibilitas tidak berjalan</string>
     <string name="banner_a11y_locked_detail">Akan kembali setelah Anda membuka kunci ponsel, tanpa perlu mengubah setelan</string>
     <string name="banner_no_model">Belum ada model yang bisa dipakai</string>
@@ -68,6 +59,8 @@
     <string name="explain_a11y_off">Aktifkan layanan aksesibilitas</string>
     <string name="explain_a11y_off_body">Laaper memakai layanan aksesibilitas untuk membaca dan mengendalikan layar virtualnya sendiri. Cari Laaper di Aksesibilitas pada setelan sistem (di beberapa ponsel ada di bawah “Aplikasi yang diunduh” atau “Layanan terpasang”) dan aktifkan.</string>
     <string name="explain_a11y_not_running_body">Setelan sistem menunjukkan layanan aksesibilitas Laaper aktif, tetapi sebenarnya tidak berjalan (ini sering terjadi setelah Laaper dihentikan paksa). Matikan Laaper di setelan aksesibilitas, lalu aktifkan lagi.</string>
+    <string name="explain_a11y_restricted_off_body">Jika Android mencegah Anda mengaktifkan Laaper, buka info aplikasi Laaper dan pilih «Izinkan setelan dibatasi» dari menu jika opsi tersebut tersedia. Lalu kembali ke Aksesibilitas dan aktifkan Laaper.</string>
+    <string name="explain_a11y_restricted_body">Android dapat mencegah aplikasi yang dipasang di luar toko aplikasi terhubung ke aksesibilitas sampai setelan dibatasi diizinkan. Buka info aplikasi Laaper, buka menunya, lalu pilih «Izinkan setelan dibatasi» jika tersedia. Setelah itu, nonaktifkan Laaper lalu aktifkan lagi di Aksesibilitas.</string>
     <string name="explain_no_model">Tambahkan model</string>
     <string name="explain_no_model_body">Laaper memerlukan model bahasa besar dengan pemanggilan alat untuk berpikir dan bertindak. Cukup masukkan URL penyedia, nama model, dan kunci API.</string>
     <string name="explain_focus">Disarankan Android 14 atau lebih baru</string>

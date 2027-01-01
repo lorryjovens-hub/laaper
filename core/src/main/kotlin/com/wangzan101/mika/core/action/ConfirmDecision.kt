@@ -1,18 +1,34 @@
 package com.wangzan101.mika.core.action
 
-import com.wangzan101.mika.core.gate.ConfirmationGate
-import com.wangzan101.mika.core.risk.IrrevAction
-import com.wangzan101.mika.core.gate.Irreversible
-import com.wangzan101.mika.core.gate.IrreversibleDetector
-import com.wangzan101.mika.core.gate.Permit
-import com.wangzan101.mika.core.uistate.ScreenSnapshot
-import com.wangzan101.mika.core.uistate.interfaces
+import com.wangzan101.mika.core.safety.gate.APP_STORES
+import com.wangzan101.mika.core.safety.gate.ConfirmationGate
+import com.wangzan101.mika.core.safety.gate.ConfirmationRequest
+import com.wangzan101.mika.core.safety.gate.IrrevAction
+import com.wangzan101.mika.core.safety.gate.Irreversible
+import com.wangzan101.mika.core.safety.gate.IrreversibleDetector
+import com.wangzan101.mika.core.safety.gate.Permit
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.interfaces
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import com.wangzan101.mika.core.tool.Verb
 import com.wangzan101.mika.core.run.RunProvenance
+
+private val INSTALL_LABELS = setOf(
+    "安装", "立即安装", "下载安装", "安裝", "立即安裝", "install", "install now", "instalar",
+    "installer", "installieren", "インストール", "설치", "установить", "تثبيت", "نصب", "yükle", "cài đặt",
+)
+
+private fun installRequest(verb: Verb?, args: JsonObject, screen: ScreenSnapshot?): ConfirmationRequest? {
+    if (verb != Verb.Tap || screen == null || screen.web != null) return null
+    val pkg = screen.packageName ?: return null
+    if (pkg !in APP_STORES && !pkg.endsWith(".packageinstaller")) return null
+    val button = ClassifiedRisk.target(verb, args, screen)?.name?.trim() ?: return null
+    if (button.lowercase() !in INSTALL_LABELS) return null
+    return ConfirmationRequest(IrrevAction.other, button, button, null, pkg)
+}
 
 /** 一次动作执行前的审批结论。 */
 sealed interface Decision {
@@ -22,19 +38,22 @@ sealed interface Decision {
     data class Traced(val detail: String) : Decision
     /** 找不到点在哪个元素上,这一来源不盲点。 */
     data object Unresolved : Decision
-    /** 这一步要花钱,要用户这一次的同意,没有可用的。 */
-    data class Required(val hit: Irreversible) : Decision
+    /**
+     * 这一步要用户这一次的同意(花钱,或 [ask] 不为空时是工具声明要问的不在屏上的一步),没有可用的。
+     * 有 [ask] 时调用方能问人就当场问(见 [FollowUp.approve])。
+     */
+    data class Required(val hit: Irreversible, val ask: ConfirmationRequest? = null) : Decision
     /** 有同意,但和这一步对不上;那次同意已作废。 */
     data class Mismatch(val hit: Irreversible, val reason: String) : Decision
     /** 要花钱,本次运行却问不到手机旁的用户,直接拒绝。 */
-    data object Denied : Decision
+    data class Denied(val hit: Irreversible) : Decision
     /** 作用在 Mika 自己身上,不做。 */
     data object OwnApp : Decision
 }
 
 /**
  * 不可逆判定、审批与同意核对。整个代码库里只有这里调用 [IrreversibleDetector] 的判定和 [ConfirmationGate.permits]
- * (有测试守着),各来源只在 [OriginPolicy] 里写明哪里不同;问不问由 [ApprovalPolicy.decide] 定(只有付款问)。
+ * (有测试守着),各来源只在 [OriginPolicy] 里写明哪里不同;问不问由 [ApprovalPolicy.decide] 定(付款和工具声明要问的拨号、重置清空问)。
  */
 class ConfirmDecision(
     private val tools: ToolDispatcher,
@@ -72,7 +91,7 @@ class ConfirmDecision(
         val aim = tools.interfaces.actionTarget(tools.declared(tool), args)
         val checked = aim.args
         if (ownApp(tool, args, aim.aimed)) return Decision.OwnApp
-        tools.approvalRisk(tool)?.let { declared ->
+        tools.approvalRisk(tool, checked)?.let { declared ->
             return approve(tool, checked, origin, null, declared, null, null, null) ?: Decision.Clear
         }
         if (confirmations == null && !policy.judgeWithoutGate) return Decision.Clear
@@ -87,6 +106,20 @@ class ConfirmDecision(
         val seen = aim.seen
         val hit = IrreversibleDetector.classify(target, checked, snap, fresh)
         val risk = risks.assess(verb, hit) { fresh ?: snap }
+        // 可能已在商店内，或由别的应用跳入商店。允许打开商店不等于允许点安装。
+        val requested = installRequest(verb, checked, snap)
+        val current = if (verb == Verb.Tap) installRequest(verb, aim.portArgs(), fresh) else null
+        val install = requested ?: current
+        if (install != null && !risk.payment) {
+            // 授权等待期间页面可能换到了另一个应用。只允许原页、原按钮、单次点击。
+            if (requested != current || !aim.samePage(fresh)) {
+                if (confirmations?.granted == install) confirmations.permitsExactly(install, origin.step)
+                return Decision.Mismatch(Irreversible(install.action, install.content),
+                    "The store page changed. Read it again before asking for permission to install.")
+            }
+            val ask = Risk(ActionRisk.Irreversible, ask = install, singleUse = true)
+            return approve(tool, checked, origin, null, ask, fresh, null, null) ?: Decision.Clear
+        }
         outwardSite = outward(hit, fresh ?: snap)
         approve(tool, checked, origin, hit, risk, fresh ?: snap, typing, seen)?.let { return it }
         if (hit != null || !IrreversibleDetector.unresolved(target, checked, snap, fresh)) return Decision.Clear
@@ -111,8 +144,8 @@ class ConfirmDecision(
         typing: String?, seen: String?,
     ): Decision? {
         val policy = origin.policy
-        // 没命中不可逆判定的(工具自己声明的风险):按动作落在的元素记成「其他」
-        val asked = hit ?: Irreversible(IrrevAction.other,
+        // 没命中不可逆判定的(工具自己声明的风险):有申报按申报记,否则按动作落在的元素记成「其他」
+        val asked = hit ?: risk.ask?.let { Irreversible(it.action, it.content) } ?: Irreversible(IrrevAction.other,
             screen?.let { ClassifiedRisk.target(tools.verb(tool), checked, it) }?.name?.trim()?.takeIf { it.isNotEmpty() } ?: tool)
         // 对外、要花钱和没放行的都记下;界面上的改动不记
         fun audit(decision: String) {
@@ -120,21 +153,19 @@ class ConfirmDecision(
         }
         when (ApprovalPolicy.decide(risk, provenance)) {
             Approval.Allow -> return null.also { audit("allowed") }
-            Approval.Deny -> return Decision.Denied.also { audit("denied") }
+            Approval.Deny -> return Decision.Denied(asked).also { audit("denied") }
             Approval.Ask -> Unit
         }
-        val required = Decision.Required(asked)
+        val required = Decision.Required(asked, risk.ask)
         val gate = confirmations?.takeIf { policy.usesGrant } ?: return required.also { audit("required") }
-        return when (val p = gate.permits(asked, screen, origin.step, typing, listOfNotNull(seen))) {
+        // 用户这次任务里选过「同类都允许」的那类(只有 Risk.taskWide 的才可能有):不再问
+        if (risk.taskWide && risk.ask?.let(gate::allowsForTask) == true) return null.also { audit("allowed") }
+        val permit = risk.ask?.let { gate.permitsExactly(it, origin.step) } ?: gate.permits(asked, screen, origin.step, typing, listOfNotNull(seen))
+        return when (val p = permit) {
             Permit.Allowed -> null.also { audit("allowed") }
             Permit.NoGrant -> required.also { audit("required") }
             is Permit.Mismatch -> Decision.Mismatch(asked, p.reason).also { audit("mismatch") }
         }
-    }
-
-    /** 执行了一个写操作:同意按它的规则作废或保留。 */
-    fun noteWrite(tool: String) {
-        confirmations?.noteWrite(tools.verb(tool))
     }
 
     /** 留痕:点的是哪个编号、那次读屏多久以前,或点的坐标。 */

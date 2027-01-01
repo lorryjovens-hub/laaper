@@ -3,6 +3,7 @@ package com.wangzan101.mika.core.cap.sandbox
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import com.wangzan101.mika.core.workspace.FileNames
 import com.wangzan101.mika.core.workspace.SandboxError
 import com.wangzan101.mika.core.workspace.SandboxPaths
 
@@ -22,10 +23,7 @@ object ShareRules {
             ?: throw SandboxError("path_outside_workspace", "Only files inside /workspace can be shared; links that lead outside are refused.", recoverable = true)
         val given = name?.trim() ?: f.name
         if (!plainName(given)) throw SandboxError("invalid_arguments", "name: must be a plain file name without control characters", recoverable = true)
-        val saveAs = fitName(given)
-        if (refusedType(saveAs) || refusedType(f.name)) {
-            throw SandboxError("share_refused_type", "App installation packages (.apk, .apks, .xapk, .aab) cannot be shared.", recoverable = false)
-        }
+        val saveAs = FileNames.fit(given)
         val hp = f.toPath()
         if (!Files.exists(hp, LinkOption.NOFOLLOW_LINKS)) throw SandboxError("file_not_found", "$p does not exist.", recoverable = true)
         if (!Files.isRegularFile(hp, LinkOption.NOFOLLOW_LINKS)) throw SandboxError("not_a_file", "$p is not a regular file.", recoverable = true)
@@ -34,47 +32,5 @@ object ShareRules {
         return f to saveAs
     }
 
-    /** 单个文件名:不含路径分隔符、控制字符、格式字符(改写方向、零宽等,能让显示的名字和实际的对不上)与行/段分隔符。 */
-    fun plainName(n: String): Boolean =
-        n.isNotEmpty() && '/' !in n && '\\' !in n && n != "." && n != ".." &&
-            n.codePoints().noneMatch(::hiddenChar)
-
-    /** 不让导出:安装包放进「下载」里,用户一点就可能装上沙箱里做出来的 App。 */
-    private val REFUSED_TYPES = setOf("apk", "apks", "xapk", "aab")
-
-    fun refusedType(name: String): Boolean = name.substringAfterLast('.', "").trim().lowercase() in REFUSED_TYPES
-
-    /** 文件名上限 255 字节(UTF-8),留出系统加「 (n)」序号的余地。 */
-    const val NAME_MAX_BYTES = 240
-
-    /** 按 UTF-8 字节(和可选的字数)截短,保留扩展名(扩展名本身太长时不保留),不劈开字符。 */
-    fun fitName(name: String, maxBytes: Int = NAME_MAX_BYTES, maxChars: Int = Int.MAX_VALUE): String {
-        fun bytes(t: String) = t.toByteArray(Charsets.UTF_8).size
-        fun chars(t: String) = t.codePointCount(0, t.length)
-        if (bytes(name) <= maxBytes && chars(name) <= maxChars) return name
-        val dot = name.lastIndexOf('.')
-        val ext = if (dot > 0) name.substring(dot) else ""
-        val keepExt = ext.isNotEmpty() && bytes(ext) <= 32 && chars(ext) < maxChars
-        val base = if (keepExt) name.substring(0, dot) else name
-        val roomBytes = maxBytes - if (keepExt) bytes(ext) else 0
-        val roomChars = if (maxChars == Int.MAX_VALUE) Int.MAX_VALUE else maxChars - if (keepExt) chars(ext) else 0
-        val sb = StringBuilder()
-        var used = 0
-        var count = 0
-        var i = 0
-        while (i < base.length && count < roomChars) {
-            val cp = base.codePointAt(i)
-            val n = bytes(String(Character.toChars(cp)))
-            if (used + n > roomBytes) break
-            sb.appendCodePoint(cp)
-            used += n
-            count++
-            i += Character.charCount(cp)
-        }
-        return sb.toString() + if (keepExt) ext else ""
-    }
-
-    /** 控制字符、格式字符(Cf)与 U+2028/U+2029。 */
-    fun hiddenChar(cp: Int): Boolean =
-        Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT.toInt() || cp == 0x2028 || cp == 0x2029
+    fun plainName(n: String): Boolean = SandboxPaths.plainName(n)
 }

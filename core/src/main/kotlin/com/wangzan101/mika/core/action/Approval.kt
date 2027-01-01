@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.action
 
+import com.wangzan101.mika.core.safety.gate.ConfirmationRequest
 import com.wangzan101.mika.core.run.Attendance
 import com.wangzan101.mika.core.run.RunOrigin
 import com.wangzan101.mika.core.run.RunProvenance
@@ -14,11 +15,24 @@ enum class ActionRisk { Read, Change, External, Irreversible, Unknown;
     val outward: Boolean get() = this == External || this == Irreversible || this == Unknown
 }
 
-/** [payment] 为 true 时这一步要花钱(付款、下单,或屏上有应付金额时的对外动作):询问时只有它先问用户。 */
-data class Risk(val level: ActionRisk, val payment: Boolean = false)
+/**
+ * [payment] 为 true 时这一步真要花钱(付款、下单,或屏上有应付金额时的确认):询问时先问用户。
+ * [ask] 给出询问时要展示的具体动作，包括工具声明和读屏识别出的安装操作。
+ * [singleUse] 限制同意只对当前步骤有效，如打开商店和点击安装。
+ */
+data class Risk(
+    val level: ActionRisk, val payment: Boolean = false, val ask: ConfirmationRequest? = null,
+    val singleUse: Boolean = false,
+) {
+    /** 只有允许复用的非付款请求才提供任务内同类放行。 */
+    val taskWide: Boolean get() = ask != null && !payment && !singleUse
+}
 
-/** 用户在确认卡片上的选择:同意这一次,或不同意。 */
-enum class ConfirmChoice { Once, Deny;
+/**
+ * 用户在确认卡片上的选择:同意这一次,这次任务内同类都同意([Task],付款和单次确认不给,见 [Risk.taskWide];
+ * 同类见 [com.wangzan101.mika.core.safety.gate.ConfirmationGate.sameKind]),或不同意。
+ */
+enum class ConfirmChoice { Once, Task, Deny;
 
     val approved: Boolean get() = this != Deny
 }
@@ -29,7 +43,7 @@ fun interface ApprovalSettings {
     fun autonomous(): Boolean
 
     companion object {
-        /** 询问(默认):只有付款先问。 */
+        /** 询问(默认):付款和工具声明要问的那几步(拨号、重置清空,见 [Risk.ask])先问。 */
         val ASK = ApprovalSettings { false }
     }
 }
@@ -43,11 +57,21 @@ sealed interface Approval {
     data object Deny : Approval
 }
 
-/** 审批判定:纯函数。只有付款要问;问不到人(无人值守、子任务)或不在手机上(渠道、定时、MCP 发起的)时付款不做。 */
+/**
+ * 审批判定是纯函数。付款只在手机上问，工具声明和安装按钮的确认见 [Risk.ask]。
+ * 机主自己的任务([RunProvenance.ownerTask]:手机上、机主私聊渠道、定时)里不可逆的一步(发短信、删一条、挂电话)照做;
+ * 要问的在手机上问,渠道里在那段私聊里问,定时任务问机主绑定的渠道(问不到就不做)。
+ * 群聊、电脑交来的(MCP)、子任务照旧:花钱、要问的、不可逆的都不做。
+ */
 object ApprovalPolicy {
     fun decide(risk: Risk, run: RunProvenance = RunProvenance()): Approval = when {
-        !risk.payment -> Approval.Allow
-        run.attendance == Attendance.Unattended || run.origin != RunOrigin.Ui -> Approval.Deny
+        // 付款只在手机上、有人在时问
+        risk.payment -> if (run.origin == RunOrigin.Ui && run.attendance != Attendance.Unattended) Approval.Ask else Approval.Deny
+        // 群聊、电脑、子任务:要问的、不可逆的都不做;只读、界面改动、对外但可撤销的照做
+        !run.ownerTask -> if (risk.ask != null || risk.level == ActionRisk.Irreversible) Approval.Deny else Approval.Allow
+        risk.ask == null -> Approval.Allow
+        // 手机上没人(无人值守的手机任务)问不到;定时任务问不问得到由问的那一侧看有没有绑定的渠道
+        run.origin == RunOrigin.Ui && run.attendance == Attendance.Unattended -> Approval.Deny
         else -> Approval.Ask
     }
 }

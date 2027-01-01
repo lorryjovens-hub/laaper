@@ -10,12 +10,28 @@
         </intent>
     </queries>
     <application>
+        <activity android:name="com.wangzan101.mika.cap.phone.display.RotationTestActivity"
+            android:exported="true" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
         <!-- 测试用页面,由测试用 am start 打开到虚拟屏。它们运行在测试包自己的进程里、不带 Kotlin 标准库,
              所以用 Java 写;类名必须和源文件里的一致(ManifestProvidersTest 会查) -->
         <activity android:name="com.wangzan101.mika.cap.phone.a11y.SecureTestActivity" android:exported="true" />
         <activity android:name="com.wangzan101.mika.cap.phone.a11y.PlainTestActivity" android:exported="true" />
+        <!-- 只能长按的列表行:读屏给编号、元素表里也留一行 -->
+        <activity android:name="com.wangzan101.mika.cap.phone.a11y.LongClickableRowActivity" android:exported="true" />
+        <!-- 自己画字、只用事件报文字的控件 -->
+        <activity android:name="com.wangzan101.mika.cap.phone.a11y.EventOnlyTextActivity" android:exported="true" />
+        <activity android:name="com.wangzan101.mika.cap.phone.a11y.GestureTapTestActivity" android:exported="true" />
         <activity android:name="com.wangzan101.mika.a11y.WebEditorTestActivity" android:exported="true" />
         <activity android:name="com.wangzan101.mika.cap.phone.a11y.FieldsTestActivity" android:exported="true" />
+        <activity android:name="com.wangzan101.mika.cap.phone.a11y.KeyOnlyEditorTestActivity"
+            android:exported="true" android:theme="@android:style/Theme.Material.NoActionBar" />
+        <activity android:name="com.wangzan101.mika.cap.phone.a11y.ClipboardEditorTestActivity"
+            android:exported="true" android:theme="@android:style/Theme.Material.NoActionBar" />
+        <activity android:name="com.wangzan101.mika.cap.phone.a11y.HiddenFocusedEditorActivity"
+            android:exported="true" android:theme="@android:style/Theme.Material.NoActionBar" />
+        <activity android:name="com.wangzan101.mika.cap.phone.a11y.PointFocusEditorActivity"
+            android:exported="true" android:theme="@android:style/Theme.Material.NoActionBar" />
         <!-- 滚轮测试页:两个原版数字滚轮 -->
         <activity android:name="com.wangzan101.mika.cap.phone.a11y.WheelPickerTestActivity" android:exported="true" />
         <!-- 从应用上下文打开别的 App:重现「开到用户主屏上」 -->

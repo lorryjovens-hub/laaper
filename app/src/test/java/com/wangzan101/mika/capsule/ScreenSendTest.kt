@@ -3,47 +3,14 @@ package com.wangzan101.mika.capsule
 import org.junit.Rule
 import com.wangzan101.mika.i18n.ChineseTexts
 import com.wangzan101.mika.core.agent.TaskState
-import com.wangzan101.mika.ui.ScreenCopy
+import com.wangzan101.mika.chat.ui.ScreenCopy
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 双击还是单击、截下的屏幕发进哪个对话、带屏幕的话在列表里怎么称呼。 */
+/** 截屏预览发进哪个对话、带屏幕的话在列表里怎么称呼。 */
 class ScreenSendTest {
     @get:Rule val texts = ChineseTexts()
-
-    @Test fun secondTapWithinTimeoutIsDouble() {
-        val t = DoubleTap(300)
-        assertEquals(DoubleTap.Tap.First, t.tap(1_000))
-        assertEquals(DoubleTap.Tap.Double, t.tap(1_250))
-        // 双击之后到时也不再算单击
-        assertFalse(t.settle(1_400))
-    }
-
-    @Test fun singleTapSettlesAfterTimeout() {
-        val t = DoubleTap(300)
-        assertEquals(DoubleTap.Tap.First, t.tap(1_000))
-        assertFalse(t.settle(1_200))
-        assertTrue(t.settle(1_300))
-        assertFalse("只算一次", t.settle(1_400))
-    }
-
-    @Test fun lateSecondTapStartsOver() {
-        val t = DoubleTap(300)
-        t.tap(1_000)
-        assertEquals(DoubleTap.Tap.First, t.tap(1_400))
-        assertEquals(DoubleTap.Tap.Double, t.tap(1_600))
-    }
-
-    @Test fun resetForgetsTheFirstTap() {
-        val t = DoubleTap(300)
-        t.tap(1_000)
-        t.reset()
-        assertFalse(t.settle(2_000))
-        assertEquals(DoubleTap.Tap.First, t.tap(2_100))
-    }
 
     private fun run(key: String, conversation: String, state: TaskState, kind: CapsuleKind, onScreen: Boolean = false) =
         CardRun(CapsuleRun(key, conversation, state, goal = "g", onScreen = onScreen), kind, "")

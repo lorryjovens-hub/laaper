@@ -5,7 +5,6 @@
     <string name="metrics_act">Actions</string>
     <string name="metrics_other">Other (waits, retries)</string>
     <string name="metrics_title">Run stats</string>
-    <string name="metrics_sub">Time, model round trips and tokens of recent runs</string>
     <string name="metrics_empty">No run stats yet. Ask Laaper to do something and it’ll be recorded here.</string>
     <string name="metrics_note">Only the last %1$d runs on this phone are counted. Time starts when Laaper begins working; first feedback is when you first see what it’s doing.</string>
     <string name="metrics_copy">Copy JSON</string>
@@ -27,7 +26,8 @@
     <string name="metrics_output_tokens">Output tokens</string>
     <string name="usage_cached">Cache hits</string>
     <string name="metrics_no_usage">No usage reported</string>
-    <string name="metrics_all_calls">All model requests</string>
+    <string name="metrics_all_calls">All logical model calls</string>
+    <string name="metrics_all_http_calls">All HTTP requests</string>
     <plurals name="metrics_all_calls_value">
         <item quantity="one">%1$d (incl. side calls and retries)</item>
         <item quantity="other">%1$d (incl. side calls and retries)</item>

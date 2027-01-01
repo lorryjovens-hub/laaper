@@ -1,5 +1,7 @@
 package com.wangzan101.mika.cap.web.cdp
 
+import com.wangzan101.mika.core.workspace.runSuspendCatching
+import com.wangzan101.mika.diag.MikaLog
 import android.content.Context
 import android.icu.util.ULocale
 import android.os.Process
@@ -16,7 +18,7 @@ import com.wangzan101.mika.core.cap.web.cdp.CdpDiscovery
 import com.wangzan101.mika.core.cap.web.cdp.CdpSession
 import com.wangzan101.mika.core.cap.web.cdp.CdpTransport
 import com.wangzan101.mika.core.cap.web.cdp.evaluate
-import com.wangzan101.mika.core.shell.DevtoolsSocket
+import com.wangzan101.mika.core.device.shell.DevtoolsSocket
 import com.wangzan101.mika.core.cap.web.WebUrlPolicy
 import android.os.ParcelFileDescriptor
 import com.wangzan101.mika.cap.web.WebHost
@@ -101,17 +103,27 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
         val st = tab.view.settings
         init(context, st)
         val link = Link(tab)
-        links[tab] = link
         // 视图换了大小(换了宿主显示、进出接管界面):桌面版的视口缩放跟着重算
         tab.view.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
             if (r - l != or - ol || b - t != ob - ot) onViewResized(link)
         }
+        // REQUESTED_WITH_HEADER_ALLOW_LIST 是 androidx.webkit 的公开常量,lint 误报为库内部可见
+        @Suppress("RestrictedApi")
         if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
             runCatching { WebSettingsCompat.setRequestedWithHeaderOriginAllowList(st, emptySet()) }
         }
         applySettings(st, mobile = false)
         applyIdentityScript(link)
         link.acceptLanguage = chosenAcceptLanguage()
+        // 先完成可能失败的初始化，再按标签登记进程级调试开关。
+        if (links.putIfAbsent(tab, link) == null) {
+            try {
+                debugging.acquire(link)
+            } catch (e: Throwable) {
+                links.remove(tab, link)
+                throw e
+            }
+        }
     }
 
     /** 主文档加载前(主线程,可挂起):按目标网站选好手机版或桌面版,并尽量在第一次导航前连好会话、设好仿真。 */
@@ -206,7 +218,7 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
             link.identityScript = null
         } else if (link.identityScript == null) {
             link.identityScript = runCatching { WebViewCompat.addDocumentStartJavaScript(link.tab.view, DesktopProfile.identityScript(), setOf("*")) }
-                .onFailure { Log.w(TAG, "identity script on tab ${link.tab.id}: ${it.message}") }.getOrNull()
+                .onFailure { MikaLog.w(TAG, "identity script on tab ${link.tab.id}: ${it.message}") }.getOrNull()
         }
     }
 
@@ -215,16 +227,22 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
         val s = link.session?.takeIf { !it.closed.value } ?: return
         scope.launch {
             link.lock.withLock {
-                if (link.session === s && !link.mobile) runCatching { configure(link, s) }.onFailure { Log.w(TAG, "re-fit tab ${link.tab.id}: ${it.message}") }
+                if (link.session === s && !link.mobile) runSuspendCatching { configure(link, s) }.onFailure { MikaLog.w(TAG, "re-fit tab ${link.tab.id}: ${it.message}") }
             }
         }
     }
 
     /** 标签关了:断开会话、忘掉它。 */
     fun release(tab: WebTab) {
-        val link = links.remove(tab) ?: return
-        link.session?.let { s -> scope.launch { s.close() } }
+        val link = synchronized(this) {
+            val removed = links.remove(tab) ?: return
+            if (links.isEmpty()) resetRoute()
+            removed
+        }
+        val session = link.session
         link.session = null
+        session?.let { scope.launch { it.close() } }
+        debugging.release(link)
     }
 
     /** 记下站点用手机版还是桌面版;当前页要由调用方重新加载(加载前 [beforeLoad] 会换过来)。 */
@@ -295,16 +313,11 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
     @Volatile private var defaultUa: String = ""
     @Volatile private var defaultMetadataJson: JsonObject? = null
     @Volatile private var appContext: Context? = null
-    @Volatile private var debuggingOn = false
 
     private val socketName: String get() = DevtoolsSocket.name(Process.myPid())
 
     @Synchronized
     private fun init(context: Context, st: WebSettings) {
-        if (!debuggingOn) {
-            WebView.setWebContentsDebuggingEnabled(true)
-            debuggingOn = true
-        }
         if (modes == null) modes = SiteModes(File(context.applicationContext.filesDir, "web"))
         if (appContext == null) appContext = context.applicationContext
         if (desktopUa != null) return
@@ -368,13 +381,13 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
         link.session?.takeIf { !it.closed.value }?.let { return it }
         val tab = link.tab
         if (tab.destroyed || tab.crashed || links[tab] !== link || !retryAllowed(link)) return null
-        val p = path() ?: return null
+        val p = path(link) ?: return null
         val s = try {
             link.targetId?.let { reopen(p, it) } ?: find(p, link)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "attach tab ${tab.id}: ${e.message}")
+            MikaLog.w(TAG, "attach tab ${tab.id}: ${e.message}")
             null
         }
         if (s == null) {
@@ -383,13 +396,21 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
             if (p.route == Route.Relay) invalidate(p)
             return null
         }
-        link.session = s
+        // 连接建立期间标签可能已经关闭。不能复活该标签或留下无人持有的会话。
+        val attached = synchronized(this) {
+            if (links[tab] !== link || tab.destroyed || tab.crashed) false
+            else { link.session = s; true }
+        }
+        if (!attached) {
+            s.close()
+            return null
+        }
         link.degradedAt = 0L
         link.configured = null
         // 新会话上没有仿真(断开时 WebView 已撤销)
         link.metricsSet = false
         link.sessionScriptId = null
-        runCatching { configure(link, s) }.onFailure { Log.w(TAG, "emulation on tab ${tab.id}: ${it.message}") }
+        runSuspendCatching { configure(link, s) }.onFailure { MikaLog.w(TAG, "emulation on tab ${tab.id}: ${it.message}") }
         if (!link.everAttached && link.loadedBeforeAttach && (!link.mobile || link.acceptLanguage != null)) {
             // 页面在仿真设好之前就加载了(弹出的标签、第一页没等到会话等):按桌面版或选定的语言重新加载一次。
             // WebView 设置里没有语言这一项,只有仿真能换请求头,所以手机版选定了语言时也要重载
@@ -424,10 +445,10 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
             desktop?.let { s.send("Emulation.setUserAgentOverride", PageLanguage.withLanguage(it, link.acceptLanguage), timeoutMs = CALL_TIMEOUT_MS) }
             // 触摸、指针与悬停:每条单独发,内核不认的那条不影响别的
             for ((m, p) in DesktopProfile.emulationCalls()) {
-                runCatching { s.send(m, p, timeoutMs = CALL_TIMEOUT_MS) }.onFailure { Log.i(TAG, "$m not applied on tab ${link.tab.id}: ${it.message}") }
+                runSuspendCatching { s.send(m, p, timeoutMs = CALL_TIMEOUT_MS) }.onFailure { Log.i(TAG, "$m not applied on tab ${link.tab.id}: ${it.message}") }
             }
             if (link.sessionScriptId == null && !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                link.sessionScriptId = runCatching {
+                link.sessionScriptId = runSuspendCatching {
                     s.send("Page.addScriptToEvaluateOnNewDocument", buildJsonObject { put("source", DesktopProfile.identityScript()) }, timeoutMs = CALL_TIMEOUT_MS)["identifier"]
                         ?.jsonPrimitive?.contentOrNull
                 }.getOrNull()
@@ -469,7 +490,7 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
         return v
     }
 
-    private suspend fun readDpr(s: CdpSession): Double? = runCatching {
+    private suspend fun readDpr(s: CdpSession): Double? = runSuspendCatching {
         s.evaluate("devicePixelRatio", timeoutMs = CALL_TIMEOUT_MS)["value"]?.jsonPrimitive?.contentOrNull?.toDouble()
     }.getOrNull()
 
@@ -481,7 +502,7 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
             link.session = null
             // 每次断线各重连一次;连不上这个标签降级,过一阵再试
             delay(RECONNECT_BACKOFF_MS)
-            if (attach(link) == null) Log.w(TAG, "tab ${tab.id} lost its devtools session and could not reconnect: degraded")
+            if (attach(link) == null) MikaLog.w(TAG, "tab ${tab.id} lost its devtools session and could not reconnect: degraded")
         }
     }
 
@@ -511,7 +532,7 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
             }
             s.close()
         }
-        Log.w(TAG, "no devtools target carries tab ${tab.id}'s marker (${candidates.size} candidates)")
+        MikaLog.w(TAG, "no devtools target carries tab ${tab.id}'s marker (${candidates.size} candidates)")
         return null
     }
 
@@ -522,7 +543,7 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "devtools connect via ${p.route}: ${e.message}")
+            MikaLog.w(TAG, "devtools connect via ${p.route}: ${e.message}")
             null
         }
 
@@ -536,7 +557,10 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
         return withTimeoutOrNull(MARK_TIMEOUT_MS) { done.await() } ?: false
     }
 
-    private suspend fun path(): Path? = pathLock.withLock {
+    private suspend fun path(link: Link): Path? = pathLock.withLock {
+        fun publish(p: Path?, route: Route): Path? = synchronized(this@WebDevtools) {
+            if (links[link.tab] !== link) null else this@WebDevtools.publish(p, route)
+        }
         val forced = forceRoute
         if (forced == Route.None) return publish(null, Route.None)
         path?.let { if (forced == null || it.route == forced) return it }
@@ -571,10 +595,11 @@ class WebDevtools(private val relay: ((String) -> ParcelFileDescriptor?)?) {
     }
 
     private suspend fun probe(t: CdpTransport): Boolean =
-        runCatching { CdpDiscovery.version(t, socketName, timeoutMs = PROBE_TIMEOUT_MS) }.isSuccess
+        runSuspendCatching { CdpDiscovery.version(t, socketName, timeoutMs = PROBE_TIMEOUT_MS) }.isSuccess
 
     companion object {
         private const val TAG = "MikaDevtools"
+        private val debugging = WebDebugSwitch { WebView.setWebContentsDebuggingEnabled(it) }
         private const val ATTACH_TIMEOUT_MS = 3_000L
         /** 第一次导航前等会话的上限:连不上也不能把打开网页拖太久。 */
         private const val BEFORE_LOAD_WAIT_MS = 2_500L

@@ -8,10 +8,10 @@ import com.wangzan101.mika.capsule.CardRun
 import com.wangzan101.mika.core.agent.GateReason
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.i18n.ChineseTexts
-import com.wangzan101.mika.ui.ChatCopy
-import com.wangzan101.mika.ui.ChatViewModel
-import com.wangzan101.mika.ui.Exchange
-import com.wangzan101.mika.ui.ExchangeStatus
+import com.wangzan101.mika.chat.ui.ChatCopy
+import com.wangzan101.mika.chat.ui.ChatViewModel
+import com.wangzan101.mika.chat.ui.Exchange
+import com.wangzan101.mika.chat.ui.ExchangeStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Rule
@@ -32,8 +32,6 @@ class QueuedStateTest {
     @Test fun chatCardShowsQueuedNotPaused() {
         val ex = ChatViewModel.reduce(Exchange("订会议室", emptyList(), ExchangeStatus.Working, live = true), queued)
         assertEquals(ExchangeStatus.Queued(why), ex.status)
-        assertFalse(ChatCopy.paused(ex.status))
-        assertEquals("排队中", ChatCopy.progressLine(ex))
         assertEquals("排队中" to ChatCopy.Tone.Accent, ChatCopy.subtitle(ex, null))
     }
 

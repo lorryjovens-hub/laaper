@@ -20,7 +20,6 @@
     <string name="usage_others">기타</string>
     <string name="usage_deleted">" (삭제됨)"</string>
     <string name="usage_change_dates">날짜 변경</string>
-    <string name="usage_last_7d">7일간 %1$s</string>
     <plurals name="usage_missing">
         <item quantity="other">제공업체가 사용량을 보고하지 않은 호출 %1$d건은 집계에 포함되지 않아요.</item>
     </plurals>
@@ -34,4 +33,31 @@
     <string name="usage_input">입력</string>
     <string name="usage_output">출력</string>
     <string name="usage_calls">호출</string>
+    <string name="usage_allowance_loading">한도 확인 중…</string>
+    <string name="usage_allowance_unavailable">일시적으로 조회할 수 없음</string>
+    <string name="usage_allowance_balance">계정 잔액 %1$s</string>
+    <string name="usage_allowance_key_limit">키의 남은 지출 한도 %1$s</string>
+    <string name="usage_allowance_no_key_limit">이 키에 지출 한도가 설정되지 않음</string>
+    <string name="usage_allowance_reset_daily">매일 초기화</string>
+    <string name="usage_allowance_reset_weekly">매주 초기화</string>
+    <string name="usage_allowance_reset_monthly">매월 초기화</string>
+    <string name="usage_allowance_self_hosted">자체 호스팅 연결</string>
+    <string name="usage_allowance_unsupported">이 연결은 한도 조회를 지원하지 않음</string>
+    <string name="chat_usage_title">대화 사용량 및 컨텍스트</string>
+    <string name="chat_cache_rate">입력 캐시 적중률</string>
+    <string name="chat_cache_coverage">캐시 정보가 있는 입력 토큰 %2$s개 중 %1$s개 적중</string>
+    <string name="chat_request_context">최근 주 모델 요청</string>
+    <string name="chat_no_context">기록된 컨텍스트 구성이 아직 없습니다.</string>
+    <string name="chat_request_size">%1$s · %2$d단계 · 추정 %3$s / %4$s 토큰</string>
+    <string name="chat_context_instructions">시스템 프롬프트 및 도구 정의</string>
+    <string name="chat_context_dialogue">대화 기록</string>
+    <string name="chat_context_references">메모리, 지식 및 스킬</string>
+    <string name="chat_context_tools">도구 호출, 결과 및 이미지</string>
+    <string name="chat_context_runtime">실행 상태 및 알림</string>
+    <string name="chat_context_estimate">직전 컨텍스트 약 %1$s</string>
+    <string name="chat_fold">채팅 컨텍스트 압축</string>
+    <string name="chat_fold_hint">최근 두 번의 대화는 그대로 두고 이전 대화는 기기에서 줄입니다. 채팅 기록은 그대로 유지됩니다.</string>
+    <string name="chat_fold_saved">저장했습니다. 다음 요청부터 적용됩니다.</string>
+    <string name="chat_fold_unchanged">더 압축할 대화가 아직 없습니다.</string>
+    <string name="chat_fold_failed">저장하지 못했습니다. 다시 시도하세요.</string>
 </resources>

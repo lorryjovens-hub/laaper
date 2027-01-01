@@ -1,12 +1,16 @@
 package com.wangzan101.mika.core.agent
 
-import com.wangzan101.mika.core.observation.Place
+import com.wangzan101.mika.core.screen.observation.Place
 import com.wangzan101.mika.core.tool.placeOf
 import com.wangzan101.mika.core.model.Capabilities
 import com.wangzan101.mika.core.model.ChatModel
+import com.wangzan101.mika.core.model.GroupMember
+import com.wangzan101.mika.core.model.MemberKey
 import com.wangzan101.mika.core.model.Message
+import com.wangzan101.mika.core.model.ModelGroup
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.ToolSpec
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,6 +32,23 @@ class ModelRouterTest {
         assertSame(main, ModelRouter(main, light).pick(clean(1)))
     }
 
+    @Test fun lightGroupPoolIsRecognizedAndActive() {
+        val tool = NamedModel("tool")
+        val plain = NamedModel("plain", toolCalls = false)
+        val g = ModelGroup("g", "轻量组", members = listOf(GroupMember("a"), GroupMember("b")))
+        val pool = GroupPool(
+            g,
+            listOf(PoolMember(MemberKey("p", "tool"), tool), PoolMember(MemberKey("p", "plain"), plain, priority = 1)),
+            ModelHealthRegistry(), StickyTable(), null,
+        )
+        val r = ModelRouter(main, pool)
+        // 只要有一个成员支持工具就启用 lightSteps;具体到需要工具的步再按成员过滤
+        assertTrue(r.active)
+        assertSame(pool, r.pick(clean(2)))
+        assertTrue(r.isLight(pool))
+        assertEquals("轻量组", r.groupOf(pool))
+    }
+
     @Test fun lightAfterCleanStep() {
         val r = ModelRouter(main, light)
         assertSame(light, r.pick(clean(2)))
@@ -44,6 +65,13 @@ class ModelRouterTest {
         assertSame(main, r.pick(clean(5).copy(hasImages = true)))
         val seeing = NamedModel("seeing", vision = true)
         assertSame(seeing, ModelRouter(main, seeing).pick(clean(5).copy(hasImages = true)))
+    }
+
+    @Test fun userSteerKeepsThatStepOnMainOnly() {
+        val r = ModelRouter(main, light)
+        assertSame(main, r.pick(clean(5).copy(userSpoke = true)))
+        // 不算出状况:下一步照常给轻量模型
+        assertSame(light, r.pick(clean(6)))
     }
 
     @Test fun troubleForcesMainForTwoSteps() {
@@ -80,6 +108,12 @@ class ModelRouterTest {
         val r = ModelRouter(main, NamedModel("plain", toolCalls = false))
         assertSame(main, r.pick(clean(2)))
         assertSame(main, ModelRouter(main, null).pick(clean(2)))
+    }
+
+    // root 下跑的命令是模型写的,和 phone_system_command 一样只让主模型给
+    @Test fun rootCommandIsMainOnly() {
+        assertTrue(ModelRouter.mainOnly("root_run_command", com.wangzan101.mika.core.tool.Verb.RootCommand))
+        assertTrue(ModelRouter.mainOnly("phone_system_command", com.wangzan101.mika.core.tool.Verb.PhoneCommand))
     }
 
     @Test fun sandboxToolsAreMainOnlyAndNotBatchable() {

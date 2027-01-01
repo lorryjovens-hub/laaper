@@ -1,7 +1,7 @@
 package com.wangzan101.mika.settings
 
-import com.wangzan101.mika.core.chatgpt.ChatGptAuth
-import com.wangzan101.mika.core.chatgpt.ChatGptSession
+import com.wangzan101.mika.core.model.chatgpt.ChatGptAuth
+import com.wangzan101.mika.core.model.chatgpt.ChatGptSession
 import com.wangzan101.mika.core.model.Capabilities
 import com.wangzan101.mika.core.model.ListFailure
 import com.wangzan101.mika.core.model.ListedModel
@@ -88,7 +88,7 @@ class ChatGptProviderTest {
         assertEquals("secret-r2", store().chatGptSession(p.id)!!.refreshToken)
     }
 
-    @Test fun signOutRevokesClearsTokensAndKeepsTheProviderAndRegistration() = runTest {
+    @Test fun signOutRevokesClearsTokensKeepsTheProviderAndForgetsTheRegistration() = runTest {
         val s = store()
         s.rememberChatGptClient("client-1")
         val p = s.connectChatGpt(session(), listOf(ListedModel("gpt-x")))
@@ -100,7 +100,8 @@ class ChatGptProviderTest {
         assertFalse(after.signedIn)
         assertEquals("client-1", after.clientId)
         assertEquals("a@b.test", after.email)
-        assertEquals("client-1", store().chatGptRegistration().second)
+        // client_id 绑定账号和工作区:退出后忘掉,下次登录重新注册才能换账号或工作区;本机标识不变
+        assertNull(store().chatGptRegistration().second)
         assertEquals(p.id, store().configFor(ModelRole.Main)?.providerId)
         assertEquals(ListFailure.Auth, (store().listModels(p) as ModelListResult.Failed).reason)
         assertTrue("退出后列模型不发请求", listCalls.isEmpty())

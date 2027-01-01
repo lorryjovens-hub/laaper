@@ -64,6 +64,17 @@ class ManifestProvidersTest {
         assertEquals(0, s.getElementsByTagName("intent-filter").length)
     }
 
+    @Test
+    fun standbyRecoveryServiceOnlyAcceptsSystemJobBinding() {
+        val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/AndroidManifest.xml"))
+        val services = doc.getElementsByTagName("service")
+        val service = (0 until services.length).map { services.item(it) as Element }
+            .single { it.getAttributeNS(androidNs, "name") == ".calls.CallStandbyRecoveryJob" }
+        assertEquals("false", service.getAttributeNS(androidNs, "exported"))
+        assertEquals("android.permission.BIND_JOB_SERVICE", service.getAttributeNS(androidNs, "permission"))
+    }
+
     /** 清单里登记的组件都按全名找得到类(搬了代码的入口留着同名的薄壳)。 */
     @Test
     fun everyComponentClassExists() {
@@ -115,6 +126,23 @@ class ManifestProvidersTest {
     }
 
     /**
+     * 定位权限隐含「需要定位硬件」;网页定位不是必需功能,声明成非必需,没有 GPS 的设备也能装。
+     */
+    @Test
+    fun locationIsDeclaredAsAnOptionalFeature() {
+        val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/AndroidManifest.xml"))
+        val nodes = doc.getElementsByTagName("uses-feature")
+        val features = (0 until nodes.length).map { nodes.item(it) as Element }
+            .associateBy { it.getAttributeNS(androidNs, "name") }
+        for (name in listOf("android.hardware.location", "android.hardware.location.gps")) {
+            val feature = features[name]
+            assertTrue("uses-feature $name is missing", feature != null)
+            assertEquals(name, "false", feature!!.getAttributeNS(androidNs, "required"))
+        }
+    }
+
+    /**
      * 兼容性自检的测试页对外开放只为让内置助手(shell)开它:调用方必须持有 INTERACT_ACROSS_USERS_FULL,普通 App 打不开;
      * 没有 intent-filter,只能按组件名开;单独一个任务、不进最近任务。助手认的类名和清单一致。
      */
@@ -134,10 +162,96 @@ class ManifestProvidersTest {
         assertEquals("", a.getAttributeNS(androidNs, "taskAffinity"))
     }
 
+    /** 能力层按组件名打开主界面,这个名字和主界面的类一致。 */
+    @Test fun mainPageClassNameMatchesMainActivity() {
+        assertEquals(com.wangzan101.mika.ui.MainActivity::class.java.name, com.wangzan101.mika.cap.phone.shell.SystemIntents.MAIN_PAGE_CLASS)
+    }
+
+    @Test fun capsuleTileIsBoundOnlyByAndroidQuickSettings() {
+        val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/AndroidManifest.xml"))
+        val services = doc.getElementsByTagName("service")
+        val tile = (0 until services.length).map { services.item(it) as Element }
+            .single { it.getAttributeNS(androidNs, "name") == ".capsule.CapsuleTileService" }
+        assertEquals("false", tile.getAttributeNS(androidNs, "enabled"))
+        assertEquals("true", tile.getAttributeNS(androidNs, "exported"))
+        assertEquals("@string/capsule_tile_label", tile.getAttributeNS(androidNs, "label"))
+        assertEquals("@drawable/ic_notification", tile.getAttributeNS(androidNs, "icon"))
+        assertEquals("android.permission.BIND_QUICK_SETTINGS_TILE", tile.getAttributeNS(androidNs, "permission"))
+        val actions = tile.getElementsByTagName("action")
+        assertEquals(1, actions.length)
+        assertEquals("android.service.quicksettings.action.QS_TILE",
+            (actions.item(0) as Element).getAttributeNS(androidNs, "name"))
+    }
+
+    @Test fun capsuleTileRuntimeKeepsTheSameSystemSafeIcon() {
+        val service = File("src/main/java/com/wangzan101/mika/capsule/CapsuleTileService.kt").readText()
+        assertTrue(service.contains("Icon.createWithResource(this, R.drawable.ic_notification)"))
+        assertTrue(!service.contains("Icon.createWithResource(this, R.mipmap.ic_launcher)"))
+    }
+
+    @Test fun capsuleTileLongPressOpensMikaInsteadOfAppDetails() {
+        val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/AndroidManifest.xml"))
+        val activities = doc.getElementsByTagName("activity")
+        val main = (0 until activities.length).map { activities.item(it) as Element }
+            .single { it.getAttributeNS(androidNs, "name") == ".ui.MainActivity" }
+        val filters = main.getElementsByTagName("intent-filter")
+        val preferences = (0 until filters.length).map { filters.item(it) as Element }.single { filter ->
+            val actions = filter.getElementsByTagName("action")
+            (0 until actions.length).any {
+                (actions.item(it) as Element).getAttributeNS(androidNs, "name") ==
+                    "android.service.quicksettings.action.QS_TILE_PREFERENCES"
+            }
+        }
+        val categories = preferences.getElementsByTagName("category")
+        assertTrue((0 until categories.length).any {
+            (categories.item(it) as Element).getAttributeNS(androidNs, "name") == "android.intent.category.DEFAULT"
+        })
+    }
+
+    @Test fun mainActivityAcceptsSingleAndMultipleSharedFiles() {
+        val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/AndroidManifest.xml"))
+        val activities = doc.getElementsByTagName("activity")
+        val main = (0 until activities.length).map { activities.item(it) as Element }
+            .single { it.getAttributeNS(androidNs, "name") == ".ui.MainActivity" }
+        val filters = main.getElementsByTagName("intent-filter")
+        for (actionName in listOf("android.intent.action.SEND", "android.intent.action.SEND_MULTIPLE")) {
+            val matching = (0 until filters.length).map { filters.item(it) as Element }.filter { filter ->
+                val actions = filter.getElementsByTagName("action")
+                (0 until actions.length).any { (actions.item(it) as Element).getAttributeNS(androidNs, "name") == actionName }
+            }
+            assertEquals("Expected one intent-filter for $actionName", 1, matching.size)
+            val filter = matching.single()
+            val categories = filter.getElementsByTagName("category")
+            assertTrue((0 until categories.length).any {
+                (categories.item(it) as Element).getAttributeNS(androidNs, "name") == "android.intent.category.DEFAULT"
+            })
+            val data = filter.getElementsByTagName("data")
+            assertTrue((0 until data.length).any {
+                (data.item(it) as Element).getAttributeNS(androidNs, "mimeType") == "*/*"
+            })
+        }
+    }
+
     /** 内置助手进程按这个全名启动。 */
     @Test
     fun helperEntryClassExists() {
-        val c = Class.forName(com.wangzan101.mika.core.shell.HelperHandoff.HELPER_CLASS, false, javaClass.classLoader)
+        val c = Class.forName(com.wangzan101.mika.core.device.shell.HelperHandoff.HELPER_CLASS, false, javaClass.classLoader)
         assertTrue(c.methods.any { it.name == "main" && java.lang.reflect.Modifier.isStatic(it.modifiers) })
+    }
+
+    /** Skydive 虚拟屏桌面页单任务复用,再次唤起进搜索时走 onNewIntent 不堆叠实例。 */
+    @Test
+    fun skydiveHomeActivityReusesSingleTaskOnOwnAffinity() {
+        val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/AndroidManifest.xml"))
+        val activities = doc.getElementsByTagName("activity")
+        val home = (0 until activities.length).map { activities.item(it) as Element }
+            .single { it.getAttributeNS(androidNs, "name") == ".skydive.SkydiveHomeActivity" }
+        assertEquals("singleTask", home.getAttributeNS(androidNs, "launchMode"))
+        assertEquals("true", home.getAttributeNS(androidNs, "excludeFromRecents"))
+        assertEquals("\${applicationId}.skydive", home.getAttributeNS(androidNs, "taskAffinity"))
     }
 }

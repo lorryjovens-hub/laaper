@@ -1,9 +1,9 @@
 package com.wangzan101.mika.core.agent
 
-import com.wangzan101.mika.core.observation.Observation
+import com.wangzan101.mika.core.screen.observation.Observation
 import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
-import com.wangzan101.mika.core.guard.OperationGuards
-import com.wangzan101.mika.core.guard.GuardVerdict
+import com.wangzan101.mika.core.safety.guard.OperationGuards
+import com.wangzan101.mika.core.safety.guard.GuardVerdict
 import com.wangzan101.mika.core.action.ActionExecutor
 import com.wangzan101.mika.core.action.ActionOutcome
 import com.wangzan101.mika.core.action.Origin
@@ -11,12 +11,13 @@ import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.ToolSpec
 import com.wangzan101.mika.core.prompt.Feedback
 import com.wangzan101.mika.core.prompt.Prompts
-import com.wangzan101.mika.core.record.Redactor
-import com.wangzan101.mika.core.record.RunEvent
+import com.wangzan101.mika.core.run.record.Redactor
+import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.tool.ToolExecution
 import com.wangzan101.mika.core.tool.Until
 import com.wangzan101.mika.core.tool.UntilOutcome
+import com.wangzan101.mika.core.tool.Verb
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -31,6 +32,10 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
 
 const val DO_STEPS_TOOL = "do_steps"
+
+/** Keep the retry schema and the execution-time allowlist in sync. */
+internal fun allowedBatchTools(names: List<String>, excluded: (String) -> Boolean): List<String> =
+    names.filterNot(excluded)
 private const val MIN_STEPS = 1
 /** 只限制单次调用的资源消耗,不把连续操作的合理长度写成任务规则。 */
 private const val MAX_STEPS = 20
@@ -46,7 +51,7 @@ private const val TIMEOUT_S = "timeout_s"
 private val STEP_FIELDS = setOf("tool", "args", EXPECT, EXPECT_GONE, EXPECT_APP, WAIT_STABLE, TIMEOUT_S)
 
 /** 应用访问被挡:批里要停下,并把执行入口的说明原样带给模型。 */
-private fun appAccessDenied(code: String) = com.wangzan101.mika.core.access.AppAccessDenied.isAppAccessCode(code)
+private fun appAccessDenied(code: String) = com.wangzan101.mika.core.device.access.AppAccessDenied.isAppAccessCode(code)
 
 /** 一批里的一步;[until] 是做完之后、接着做之前要等到的样子,没给为 null。 */
 data class BatchStep(val tool: String, val argsJson: String, val until: Until? = null)
@@ -97,7 +102,11 @@ class BatchRunner(
                 break
             }
             // 上一步的界面还在变时判定会读到过渡画面,expect 也会误判
-            if (i > 0) tools.settle(SETTLE_MS)
+            if (i > 0) {
+                // 连续点按、上一步没有额外等待条件时,允许端口核对上次读屏后是否仍然稳定。
+                val consecutive = steps[i - 1].until == null && tools.verb(s.tool) == Verb.Tap && tools.surfaceOf(s.tool) == tools.surface
+                tools.settle(SETTLE_MS, if (consecutive) last?.stableRevision else null)
+            }
             val out = executor.run(Part.ToolCall("$callId.${i + 1}", s.tool, s.argsJson), Origin.Batch(step))
             val before = out.before
             note(s, null, before)
@@ -146,7 +155,7 @@ class BatchRunner(
             }
             val review = i < steps.lastIndex && screen != null &&
                 (screen["imageReason"] != null || screen["protected"] == JsonPrimitive(true) ||
-                    screen["readable"] == JsonPrimitive(false) || screen["note"] != null)
+                    screen["captureError"] != null || screen["readable"] == JsonPrimitive(false) || screen["note"] != null)
             // 动作自带的屏幕可能还是加载中的样子:等到要出现的字出现了,就不必再看图
             val until = s.until?.takeIf { hard == null && (!review || it.appears != null) }
             val waited = until?.let { tools.waitUntil(it, executor.recorder::now, steerWaiting) }

@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.cap.web.cdp
 
+import com.wangzan101.mika.core.workspace.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -20,10 +21,10 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import com.wangzan101.mika.core.uistate.CdpKey
-import com.wangzan101.mika.core.uistate.CdpKeys
-import com.wangzan101.mika.core.uistate.KeyCombo
-import com.wangzan101.mika.core.uistate.KeyModifier
+import com.wangzan101.mika.core.screen.uistate.CdpKey
+import com.wangzan101.mika.core.screen.uistate.CdpKeys
+import com.wangzan101.mika.core.screen.uistate.KeyCombo
+import com.wangzan101.mika.core.screen.uistate.KeyModifier
 
 // 网页上的真实鼠标、键盘(Input 域)。坐标一律是主框架视口的 CSS 像素,和页面脚本给的一致。
 // 节奏(轨迹、按住时长、键间隔、滚轮分格)由 [InputPacing] 给,默认 [InputPacing.Instant] 不加停顿。
@@ -245,7 +246,7 @@ suspend fun InputTrack.wheelInPlace(x: Double, y: Double, distance: Double) {
  * 拿到拖动数据后在终点补 dragEnter/dragOver/drop。返回是否走了原生拖放。
  */
 suspend fun InputTrack.mouseDrag(fromX: Double, fromY: Double, toX: Double, toY: Double, steps: Int, stepDelayMs: Long = 16): Boolean = coroutineScope {
-    val intercept = runCatching { query("Input.setInterceptDrags", buildJsonObject { put("enabled", true) }) }.isSuccess
+    val intercept = runSuspendCatching { query("Input.setInterceptDrags", buildJsonObject { put("enabled", true) }) }.isSuccess
     val intercepted = if (intercept) async(start = CoroutineStart.UNDISPATCHED) { session.events.first { it.method == "Input.dragIntercepted" } } else null
     try {
         approach(fromX, fromY)
@@ -401,7 +402,7 @@ private fun callResult(r: JsonObject): JsonObject {
  * 方向键走不到(页面拦了按键、多选框)时才用脚本设值并补发 input/change。聚焦、按键、脚本设值都算改动页面的事件。
  */
 suspend fun InputTrack.selectOptionAt(x: Double, y: Double, wanted: String): SelectOutcome {
-    runCatching { query("DOM.enable") }
+    runSuspendCatching { query("DOM.enable") }
     val loc = query(
         "DOM.getNodeForLocation",
         buildJsonObject { put("x", x.toInt()); put("y", y.toInt()); put("includeUserAgentShadowDOM", false); put("ignorePointerEventsNone", true) },
